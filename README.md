@@ -4,13 +4,32 @@ The Leptos portal and Rust API run in one Linux amd64 image. The
 controller can manage optional blocked domains in Technitium Advanced
 Blocking by client IPv4. Writes are disabled by default.
 
+## Self-service portal
+
+The portal saves category changes immediately. Edit allow and block
+entries one per line, then save or discard the draft before using other
+controls. Each list accepts up to 100 ASCII domain names. Use punycode
+for international names. The light/dark preference stays in this browser.
+
+Optional filtering combines Advertising, Tracking and the device block
+list. Set TRACKING_DOMAINS to a comma-separated list to enable Tracking.
+The allow list removes optional entries for that name and its descendants.
+An exception for a child cannot carve a hole in a broader blocked parent.
+No personal exceptions enter Technitium's administrator allow list.
+
+Pause for 15 or 60 minutes, or resume early. PostgreSQL stores the
+deadline. The controller restores optional rules on the first successful
+pass after expiry, even if the browser was closed. If the controller or
+Technitium is offline, the previous DNS configuration can persist beyond
+the timer. Mandatory protections remain in the inherited network policy.
+
 ## Enable reconciliation
 
 Start with a disposable instance. Back up the app configuration first.
 Use a dedicated HTTPS token with Apps View and Modify privileges and
 set TECHNITIUM_URL, TECHNITIUM_TOKEN and AD_DOMAINS together.
 AD_DOMAINS takes a comma-separated list of domain names supplied by the
-administrator, for example `ads.example.org,tracking.example.org`.
+administrator, for example `ads.example.org,sponsor.example.org`.
 There is no bundled ad feed. Omitting AD_DOMAINS leaves saves pending
 and makes no changes to Technitium, including previously installed rules.
 
@@ -21,8 +40,8 @@ and portal must see the same client IPv4. The worker copies the most
 specific subnet group and adds optional domains to its blocked list.
 Administrator allow rules still apply. An explicit admin host mapping,
 a disabled base group or endpoint overrides cause a failed status.
-Turning the switch off removes the managed override and restores
-subnet inheritance. Turn it off and verify removal before decommissioning.
+Disabling both categories and clearing custom blocks removes the managed
+override. Verify removal before decommissioning.
 
 The worker checks every ten seconds after each pass. A PostgreSQL
 transaction advisory lock serializes controller instances on one DB.
@@ -67,7 +86,11 @@ startup. Use a dedicated database and keep secrets out of source control.
 - Source IP is not authentication. Users sharing or inheriting an address
   share settings. Keep this preview on an isolated trusted network.
 - `GET /api/device` returns the current address, preferences and status.
-  `PUT /api/device` accepts only `{"block_ads":true}` or its false counterpart.
+  `PUT /api/device` replaces optional rules, for example
+  `{"block_ads":true,"block_tracking":false,"allow":[],"block":["news.example.org"],"bypass_minutes":15}`.
+  Omitted lists default to empty and tracking defaults to false.
+  Omit bypass_minutes or use null to keep the deadline, 0 to resume,
+  or 15 or 60 to start a pause. GET returns bypass_seconds separately.
   The first write creates the row. Concurrent saves use last write wins.
 - `GET /health/ready` returns 204 for a reachable database and any
   configured DNS client, otherwise 503. Set both `TECHNITIUM_URL`
@@ -82,7 +105,7 @@ Build assets with `(cd crates/frontend && trunk build --release --locked)`.
 From the root set `STATIC_DIR=crates/frontend/dist`, `DATABASE_URL` and
 `PORTAL_ORIGIN`, then run `cargo run --locked -p dns-controller-backend`.
 Run `cargo test --locked --workspace` for Rust tests. On a Linux Docker host
-with Chrome, jq, curl and openssl, run `bash tests/container.sh` after
+with Chrome, ChromeDriver, jq, curl and openssl, run `bash tests/container.sh` after
 building the test image. It uses a temporary database and port 18080.
 
 ## Advanced Blocking integration lab
@@ -112,4 +135,4 @@ This lab does not establish uninterrupted availability during reloads.
 With the test image built, run `WITH_CONTROLLER=1 bash tests/technitium.sh`
 to exercise the real controller against disposable PostgreSQL and a TLS
 proxy to Technitium. This mode also tests concurrent device saves, DNS
-answers, drift repair and restoring the administrator's configuration.
+answers, drift repair, exception handling, pause expiry and restoring the administrator's configuration.

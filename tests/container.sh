@@ -32,6 +32,9 @@ write=(-X PUT -H "$one" -H 'Content-Type: application/json')
 [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d '{"block_ads":true}' "$url") == 403 ]]
 write+=(-H "Origin: $origin")
 [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d '{"address":"10.0.0.12","block_ads":true}' "$url") == 422 ]]
+for invalid in '{"block_ads":true,"bypass_minutes":1440}' '{"block_ads":true,"block":["https://invalid.example"]}' '{"block_ads":true,"allow":["a.test"],"block":["A.test"]}'; do
+  [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d "$invalid" "$url") == 400 ]]
+done
 curl -fsS "${write[@]}" -d '{"block_ads":true}' "$url" | jq -e '.status=="pending"'
 docker restart "$app"
 ready
