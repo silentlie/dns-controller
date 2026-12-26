@@ -39,6 +39,28 @@ def check_cache(page):
     assert not any(p.startswith(("/api/", "/health/")) for p in paths)
 
 
+def check_draft(page):
+    allow = page.get_by_label("Allow", exact=True)
+    save = page.get_by_role("button", name="Save rules")
+    original = allow.input_value()
+    allow.fill("https://bad.example")
+    assert page.get_by_role("switch", name="Ad blocking").is_disabled()
+    with page.expect_response(lambda r: r.request.method == "PUT") as response:
+        save.click()
+    assert response.value.status == 400
+    headers = response.value.request.all_headers()
+    assert headers["x-expected-address"] == page.locator(".title code").inner_text()
+    page.locator("[role=alert]", has_text="Check domain names.").wait_for()
+    page.get_by_role("button", name="Refresh").click()
+    page.locator("aside", has_text="Unsaved domain changes").wait_for()
+    assert allow.input_value() == "https://bad.example"
+    page.get_by_role("button", name="Discard").click()
+    page.get_by_text("Preview mode.", exact=False).wait_for()
+    assert allow.input_value() == original
+    assert page.get_by_role("switch", name="Ad blocking").is_enabled()
+    assert page.locator("#startup").count() == 0
+
+
 def check_update(context, page):
     # Simulate a release, without rebuilding or changing the source checkout.
     with tempfile.TemporaryDirectory() as tmp:
@@ -66,6 +88,7 @@ with sync_playwright() as pw:
         browser = engine.launch(**options)
         context = browser.new_context(**(pw.devices[profile] if profile else {}))
         page = open_portal(context)
+        check_draft(page)
         manifest = context.request.get(origin + "/pwa/manifest.webmanifest").json()
         assert manifest["display"] == "standalone" and manifest["start_url"] == "/"
         for icon in manifest["icons"]:

@@ -2,7 +2,7 @@
 
 The Leptos portal and Rust API run in one Linux amd64 image. The
 controller can manage optional blocked domains in Technitium Advanced
-Blocking by client IPv4. Writes are disabled by default.
+Blocking by client IPv4. DNS writes are disabled by default. Database saves remain active.
 
 ## Install on a phone or desktop
 
@@ -70,7 +70,7 @@ override. Verify removal before decommissioning.
 The worker checks every ten seconds after each pass. A PostgreSQL
 transaction advisory lock serializes controller instances on one DB.
 Rows carry a revision so stale work cannot acknowledge a newer save.
-The portal polls every five seconds. Applied means configuration
+The visible portal polls every five seconds when no draft is open. Applied means configuration
 readback succeeded. DNS caches may retain earlier answers.
 A failed write that landed exactly as requested is rolled back after
 a second check. Unknown readbacks and unreadable states are left alone
@@ -115,7 +115,7 @@ startup. Use a dedicated database and keep secrets out of source control.
   Omitted lists default to empty and tracking defaults to false.
   Omit bypass_minutes or use null to keep the deadline, 0 to resume,
   or 15 or 60 to start a pause. GET returns bypass_seconds separately.
-  The first write creates the row. Concurrent saves use last write wins.
+  The portal sends X-Expected-Address with the displayed IPv4. A mismatch or duplicate returns 409 before storage. Clients should send it on every save. Requests over 128 KiB are rejected (64 KiB at the homelab proxy). The first write creates the row. Concurrent saves use last write wins.
 - `GET /health/ready` returns 204 for a reachable database and any
   configured DNS client, otherwise 503. Set both `TECHNITIUM_URL`
   (HTTPS server origin) and `TECHNITIUM_TOKEN` (Apps View only) to check
@@ -163,3 +163,55 @@ With the test image built, run `WITH_CONTROLLER=1 bash tests/technitium.sh`
 to exercise the real controller against disposable PostgreSQL and a TLS
 proxy to Technitium. This mode also tests concurrent device saves, DNS
 answers, drift repair, exception handling, pause expiry and restoring the administrator's configuration.
+
+## Release and operations
+
+Use the [homelab runbook](https://github.com/silentlie/nix-homelab-stack/blob/main/docker-compose/infra/DNS-CONTROLLER.md)
+for the opt-in Compose overlay, Vault provisioning, paired backups,
+two-client acceptance checks and rollback. The intended deployment is
+one trusted IPv4 LAN. DHCP integration, MAC identity and Authentik remain
+deferred. Use stable addresses. Keep the portal off guest networks.
+Avoid shared DNS forwarders, VPN egress and address translation between
+the clients and either service.
+
+After reviewing passing CI on main, push a new vMAJOR.MINOR.PATCH tag
+on that commit. Never move an issued tag. Container integration reruns
+Rust checks, builds for Linux amd64 and tests the image with disposable
+services. The publish job loads the tested artifact, checks revision and
+main ancestry, pushes the version without v and sha-<commit> tags to
+ghcr.io/silentlie/dns-controller, and pulls by digest. Verify both tags
+before rollout. Record the digest from the job summary. Tags can be
+reassigned by registry writers, so pin the digest. A failed publish may
+leave only one tag. Inspect the registry before retrying. Package access
+and the release process are independent of deployment.
+
+The image runs as 65532 with no writable filesystem required. Its
+health check uses GET /health/live (204). Probe /health/ready internally
+for dependencies. Do not expose health routes through the public virtual
+host. A successful probe does not establish policy convergence. Inspect
+the status counts in PostgreSQL after changes and verify DNS answers.
+
+```sql
+SELECT apply_status, count(*), min(updated_at) AS oldest_save
+FROM devices GROUP BY apply_status;
+SELECT count(*) AS overdue FROM devices
+WHERE bypass_until < now() - interval '2 minutes';
+```
+
+Investigate persistent pending rows in enforcement mode, failed rows,
+overdue pauses or repeated dependency errors. Check connectivity, token
+scope, CA trust, subgroup ownership, conflicting mappings and policy
+size. Technitium responses are limited to 16 MiB. The serialized previous
+and proposed configurations must each fit 6 MiB for a write and rollback.
+Inherited lists are copied per device. Keep feeds small and check
+available memory before increasing device counts. Pool acquisition is
+limited to five seconds and individual SQL statements to ten seconds.
+On ambiguous save failures refresh before retrying a pause.
+
+For unexpected DNS behavior, stop all writers before touching the app
+configuration. Keep evidence of current state, compare it with the paired
+backup and preserve unrelated administrator edits. Restore the database
+into an empty database and verify with a view-only token before allowing
+writes. Check for stale managed entries absent from the restored rows.
+The worker acts only on existing rows. Deleting rows cannot clean up
+orphaned overrides. Never test restoration against the production resolver.

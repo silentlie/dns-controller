@@ -30,9 +30,10 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 </head>
 <body>
 <noscript>Enable JavaScript to view or change DNS settings.</noscript>
-<div id="startup" role="status">Loading DNS settings…</div>
+<div id="startup" role="status" hidden>Loading DNS settings…</div>
 <script>
 const startup = document.getElementById("startup");
+startup.hidden = false;
 const mounted = new MutationObserver(() => {
   if (document.querySelector(".page")) {
     startup.remove();

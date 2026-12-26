@@ -218,9 +218,9 @@ fn Portal() -> impl IntoView {
               </section>
             </div>
             <section><h2>"Domain rules"</h2><p>"One domain per line. Allow removes matching optional entries, never network rules."</p>
-              <label>"Allow"<textarea rows="4" placeholder="news.example.org" spellcheck="false" autocapitalize="none" autocorrect="off" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
+              <label>"Allow"<textarea rows="4" placeholder="news.example.org" spellcheck="false" autocapitalize="none" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
                 prop:value=move ||allow.get() on:input=move |ev|{allow.set(event_target_value(&ev));dirty.set(true);}></textarea></label>
-              <label>"Block"<textarea rows="4" placeholder="ads.example.org" spellcheck="false" autocapitalize="none" autocorrect="off" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
+              <label>"Block"<textarea rows="4" placeholder="ads.example.org" spellcheck="false" autocapitalize="none" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
                 prop:value=move ||block.get() on:input=move |ev|{block.set(event_target_value(&ev));dirty.set(true);}></textarea></label>
               <div class="actions">
                 <button disabled=move ||busy.get()||!dirty.get()||error.get()==MOVED on:click=move |_|update(Some(Preferences{allow:entries(allow.get()),block:entries(block.get()),..prefs()}),false)>"Save rules"</button>
