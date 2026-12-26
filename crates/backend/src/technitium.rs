@@ -2,6 +2,45 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{env, time::Duration};
 
+// The API nests JSON inside a string. Leave room for a second round of
+// escaping on readback and refuse writes we could not safely roll back.
+const MAX_CONFIG: usize = 6 * 1024 * 1024;
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+
+fn api_endpoint(origin: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(origin)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "TECHNITIUM_URL must be an HTTPS origin"
+    );
+    Ok(url.join("/api/apps/config/get")?)
+}
+
+async fn decode<T: serde::de::DeserializeOwned>(mut response: reqwest::Response) -> Result<T> {
+    ensure!(response.status().is_success(), "unexpected HTTP status");
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|n| n <= MAX_RESPONSE as u64),
+        "API response too large"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= MAX_RESPONSE - bytes.len(),
+            "API response too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -28,10 +67,10 @@ impl Client {
         ) {
             (None, None) => Ok(None),
             (Some(url), Some(token)) => {
-                let endpoint = reqwest::Url::parse(&url)?.join("/api/apps/config/get")?;
+                let endpoint = api_endpoint(&url)?;
                 ensure!(
-                    endpoint.scheme() == "https" && !token.trim().is_empty(),
-                    "Expected HTTPS endpoint and nonempty token"
+                    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+                    "Expected nonempty Technitium token without whitespace"
                 );
                 let http = reqwest::Client::builder()
                     .timeout(Duration::from_secs(5))
@@ -52,16 +91,14 @@ impl Client {
     }
 
     pub async fn read(&self) -> Result<serde_json::Value> {
-        let result = self
+        let response = self
             .http
             .get(self.endpoint.clone())
             .bearer_auth(&self.token)
             .query(&[("name", "Advanced Blocking")])
             .send()
-            .await?
-            .error_for_status()?
-            .json::<Envelope>()
             .await?;
+        let result: Envelope = decode(response).await?;
         ensure!(result.status == "ok", "API rejected request");
         let config: serde_json::Value = serde_json::from_str(
             &result
@@ -84,10 +121,8 @@ impl Client {
             .query(&[("name", "Advanced Blocking")])
             .form(&[("config", value.to_string())])
             .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
             .await?;
+        let response: serde_json::Value = decode(response).await?;
         ensure!(response["status"] == "ok", "set rejected");
         Ok(())
     }
@@ -96,6 +131,10 @@ impl Client {
         if before == after {
             return Ok(());
         }
+        ensure!(
+            before.to_string().len() <= MAX_CONFIG && after.to_string().len() <= MAX_CONFIG,
+            "configuration exceeds safe write limit"
+        );
         ensure!(self.read().await? == *before, "stale snapshot");
         let sent = self.write(after).await;
         let observed = self.read().await?;
@@ -118,6 +157,43 @@ impl Client {
 mod tests {
     use super::*;
     use axum::{Json, Router, http::HeaderMap, routing::get};
+
+    #[test]
+    fn requires_https_origin_without_embedded_credentials_or_paths() {
+        for origin in [
+            "https://user:pass@server",
+            "http://server",
+            "https://server/test",
+            "https://server?name=test",
+            "https://server#test",
+        ] {
+            assert!(api_endpoint(origin).is_err());
+        }
+        assert_eq!(
+            api_endpoint("https://server:53443/").unwrap().as_str(),
+            "https://server:53443/api/apps/config/get"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_cannot_impersonate_successful_api_responses() {
+        let response = axum::http::Response::builder()
+            .status(302)
+            .body(r#"{"status":"ok"}"#)
+            .unwrap();
+        assert!(decode::<Envelope>(response.into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_body_even_without_length_header() {
+        let response = axum::http::Response::builder()
+            .body(" ".repeat(MAX_RESPONSE + 1))
+            .unwrap();
+        let err = decode::<serde_json::Value>(response.into())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"));
+    }
 
     #[tokio::test]
     async fn rolls_back_only_after_confirming_failed_write_landed() {

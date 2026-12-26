@@ -4,7 +4,7 @@ mod worker;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::get,
 };
@@ -123,16 +123,33 @@ fn normalize(list: &[String]) -> Result<Vec<String>, Error> {
     Ok(result)
 }
 
+fn portal_origin(raw: &str) -> anyhow::Result<HeaderValue> {
+    let url = reqwest::Url::parse(raw)?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == raw,
+        "PORTAL_ORIGIN must be an exact HTTP(S) origin"
+    );
+    Ok(raw.parse()?)
+}
+
 async fn save(
     State(app): State<App>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(prefs): Json<Preferences>,
 ) -> Result<Json<Device>, Error> {
-    if headers.get(header::ORIGIN) != Some(&app.origin) {
+    if !headers.get_all(header::ORIGIN).iter().eq([&app.origin]) {
         return Err(StatusCode::FORBIDDEN);
     }
     let address = address(peer, &headers, app.proxy)?;
+    let mut expected = headers.get_all("x-expected-address").iter();
+    if expected
+        .next()
+        .is_some_and(|v| v.as_bytes() != address.as_bytes())
+        || expected.next().is_some()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
     if !matches!(prefs.bypass_minutes, None | Some(0 | 15 | 60))
         || (prefs.block_tracking && !app.tracking)
     {
@@ -170,6 +187,15 @@ async fn ready(State(app): State<App>) -> StatusCode {
 async fn main() -> anyhow::Result<()> {
     let pool = PgPoolOptions::new()
         .max_connections(5)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET statement_timeout = '10s'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&env::var("DATABASE_URL")?)
         .await?;
     sqlx::migrate!().run(&pool).await?;
@@ -186,7 +212,7 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .map(|v| v.parse())
             .transpose()?,
-        origin: env::var("PORTAL_ORIGIN")?.parse()?,
+        origin: portal_origin(&env::var("PORTAL_ORIGIN")?)?,
         dns: technitium::Client::configured()?,
     };
     if let Ok(domains) = env::var("AD_DOMAINS") {
@@ -202,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
         ));
     }
     let routes = Router::new()
+        .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))
         .route("/api/device", get(read).put(save))
         .layer(SetResponseHeaderLayer::overriding(
@@ -211,19 +238,54 @@ async fn main() -> anyhow::Result<()> {
         .fallback_service(ServeDir::new(
             env::var("STATIC_DIR").unwrap_or_else(|_| "dist".into()),
         ))
+        .layer(DefaultBodyLimit::max(128 * 1024))
+        .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
+        .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
+        .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     axum::serve(
         listener,
         routes.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown())
     .await?;
     Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => (),
+            _ = tokio::signal::ctrl_c() => (),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_must_be_canonical() {
+        assert!(portal_origin("https://portal.lab").is_ok());
+        for bad in [
+            "null",
+            "*",
+            "file:///tmp",
+            "https://user@portal.lab",
+            "https://portal.lab/",
+            "https://portal.lab?q",
+        ] {
+            assert!(portal_origin(bad).is_err());
+        }
+    }
 
     #[test]
     fn only_trusted_peer_can_supply_one_ipv4() {

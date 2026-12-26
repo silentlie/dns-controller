@@ -31,6 +31,14 @@ curl -fsS -H "$one" "$url" | jq -e '.preferences==null and .address=="10.0.0.11"
 write=(-X PUT -H "$one" -H 'Content-Type: application/json')
 [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d '{"block_ads":true}' "$url") == 403 ]]
 write+=(-H "Origin: $origin")
+curl -fsS "$origin/health/live"
+curl -fsSI "$url" -H "$one" | grep -i '^cache-control: no-store'
+curl -fsSI "$origin/" | grep -i "frame-ancestors 'none'"
+[[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -H "Origin: $origin" -d '{"block_ads":true}' "$url") == 403 ]]
+[[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -H 'X-Expected-Address: 10.0.0.12' -d '{"block_ads":true}' "$url") == 409 ]]
+curl -fsS -H "$one" "$url" | jq -e '.preferences==null'
+[[ $(head -c 131073 /dev/zero | curl -s -o /dev/null -w '%{http_code}' "${write[@]}" --data-binary @- "$url") == 413 ]]
+write+=(-H 'X-Expected-Address: 10.0.0.11')
 [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d '{"address":"10.0.0.12","block_ads":true}' "$url") == 422 ]]
 for invalid in '{"block_ads":true,"bypass_minutes":1440}' '{"block_ads":true,"block":["https://invalid.example"]}' '{"block_ads":true,"allow":["a.test"],"block":["A.test"]}'; do
   [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d "$invalid" "$url") == 400 ]]

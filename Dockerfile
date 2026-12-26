@@ -15,10 +15,11 @@ FROM source AS server
 RUN cargo build --release --locked -p dns-controller-backend
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=server /src/target/release/dns-controller-backend /app/controller
 COPY --from=web /dist /app/dist
 USER 65532:65532
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=4s --start-period=15s --retries=3 CMD ["curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/health/live"]
 ENTRYPOINT ["/app/controller"]

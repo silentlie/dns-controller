@@ -43,9 +43,13 @@ async fn cycle(pool: &PgPool, client: &Client, ads: &[String], tracking: &[Strin
     if !locked {
         return Ok(());
     }
-    sqlx::query("UPDATE devices SET bypass_until=NULL, revision=revision+1, apply_status='pending' WHERE bypass_until<=now()").execute(&mut *tx).await?;
+    // PostgreSQL now() is fixed for this transaction. Use that same cutoff
+    // when clearing expired pauses after DNS I/O, so saves never wait on a
+    // device row lock while Technitium is unavailable.
     let devices = sqlx::query_as::<_, Rule>(
-        "SELECT host(ipv4) AS address,block_ads,block_tracking,allow_domains,block_domains,bypass_until IS NOT NULL AS paused,revision FROM devices ORDER BY ipv4",
+        "SELECT host(ipv4) AS address, block_ads, block_tracking, allow_domains, block_domains,
+                coalesce(bypass_until > now(), false) AS paused, revision
+         FROM devices ORDER BY ipv4",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -68,15 +72,33 @@ async fn cycle(pool: &PgPool, client: &Client, ads: &[String], tracking: &[Strin
     if !applied {
         eprintln!("DNS configuration could not be verified");
     }
+    let mut addresses = Vec::with_capacity(devices.len());
+    let mut revisions = Vec::with_capacity(devices.len());
+    let mut states = Vec::with_capacity(devices.len());
     for (idx, rule) in devices.into_iter().enumerate() {
         let state = if applied && valid.get(idx) == Some(&true) {
             "applied"
         } else {
             "failed"
         };
-        sqlx::query("UPDATE devices SET apply_status=$1 WHERE ipv4=$2::text::inet AND revision=$3 AND apply_status<>$1")
-            .bind(state).bind(rule.address).bind(rule.revision).execute(&mut *tx).await?;
+        addresses.push(rule.address);
+        revisions.push(rule.revision);
+        states.push(state);
     }
+    sqlx::query(
+        "UPDATE devices d
+         SET apply_status = r.state,
+             bypass_until = CASE WHEN d.bypass_until > now() THEN d.bypass_until END,
+             revision = d.revision + CASE WHEN d.bypass_until <= now() THEN 1 ELSE 0 END
+         FROM unnest($1::text[], $2::bigint[], $3::text[]) AS r(address, revision, state)
+         WHERE d.ipv4 = r.address::inet AND d.revision = r.revision
+           AND (d.apply_status <> r.state OR d.bypass_until <= now())",
+    )
+    .bind(addresses)
+    .bind(revisions)
+    .bind(states)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -121,6 +143,32 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_labels_and_preserves_dns_length_limits() {
+        for invalid in [
+            "",
+            ".example",
+            "a..example",
+            "-a.example",
+            "a-.example",
+            "*.example",
+            "a.example,",
+            "a.example/path",
+            "a.example\nb.example",
+        ] {
+            assert!(domains(invalid).is_err(), "{invalid:?}");
+        }
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(domains(&longest).unwrap(), [longest.clone()]);
+        assert!(domains(&format!("{longest}x")).is_err());
+        assert!(domains(&format!("{label}x.example")).is_err());
+        assert_eq!(
+            domains(" Foo.EXAMPLE,bar.example ").unwrap(),
+            ["foo.example", "bar.example"]
+        );
+    }
 
     #[test]
     fn exceptions_are_label_scoped_and_pause_preserves_choices() {
