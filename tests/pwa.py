@@ -15,6 +15,16 @@ def docker(*args):
     subprocess.run(["docker", *args], check=True)
 
 
+def wait_for_state(page, predicate):
+    # Playwright's wait_for_function uses eval in the page, which CSP forbids.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if page.evaluate(predicate):
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"Service worker state timed out: {predicate}")
+
+
 def open_portal(context):
     page = context.new_page()
     page.set_default_timeout(20000)
@@ -22,7 +32,7 @@ def open_portal(context):
     page.get_by_role("heading", name="DNS filtering").wait_for()
     page.get_by_text("Preview mode.", exact=False).wait_for()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.wait_for_function("!!navigator.serviceWorker.controller")
+    wait_for_state(page, "() => !!navigator.serviceWorker.controller")
     return page
 
 
@@ -71,11 +81,11 @@ def check_update(context, page):
         docker("cp", str(worker), target)
     page.locator("textarea").first.fill("unsaved.example.org")
     page.evaluate("async () => { await (await navigator.serviceWorker.ready).update() }")
-    page.wait_for_function("async () => !!(await navigator.serviceWorker.ready).waiting")
+    wait_for_state(page, "async () => !!(await navigator.serviceWorker.getRegistration())?.waiting")
     assert page.locator("textarea").first.input_value() == "unsaved.example.org"
     page.close()
     page = open_portal(context)
-    page.wait_for_function("""async () => {
+    wait_for_state(page, """async () => {
         const keys = await caches.keys();
         return keys.length === 1 && keys[0].startsWith('dns-controller-shell-next-');
     }""")
