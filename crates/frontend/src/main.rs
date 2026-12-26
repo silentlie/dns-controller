@@ -6,43 +6,79 @@ use std::time::Duration;
 async fn request(change: Option<Preferences>) -> Result<Device, &'static str> {
     let response = match change {
         None => Request::get("/api/device").send().await,
-        Some(prefs) => Request::put("/api/device").json(&prefs).map_err(|_|"Could not encode settings.")?.send().await,
-    }.map_err(|_|"Connection lost. Check your network and refresh.")?;
-    if response.status()==400 {return Err("Check domain names. Use up to 100 per list, without URLs or duplicates across lists.");}
-    if !response.ok() {return Err("Settings unavailable. Refresh to check the saved state.");}
-    response.json().await.map_err(|_|"Unexpected server response.")
+        Some(prefs) => {
+            Request::put("/api/device")
+                .json(&prefs)
+                .map_err(|_| "Could not encode settings.")?
+                .send()
+                .await
+        }
+    }
+    .map_err(|_| "Connection lost. Check your network and refresh.")?;
+    if response.status() == 400 {
+        return Err(
+            "Check domain names. Use up to 100 per list, without URLs or duplicates across lists.",
+        );
+    }
+    if !response.ok() {
+        return Err("Settings unavailable. Refresh to check the saved state.");
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| "Unexpected server response.")
 }
 
-fn entries(input:String)->Vec<String>{
-    input.lines().map(str::trim).filter(|s|!s.is_empty()).map(String::from).collect()
+fn entries(input: String) -> Vec<String> {
+    input
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 #[component]
 fn Portal() -> impl IntoView {
-    let device=RwSignal::new(None::<Device>);
-    let busy=RwSignal::new(false);
-    let error=RwSignal::new("");
-    let seconds=RwSignal::new(0i64);
-    let allow=RwSignal::new(String::new());
-    let block=RwSignal::new(String::new());
-    let dirty=RwSignal::new(false);
-    let dark=RwSignal::new(window().local_storage().ok().flatten().and_then(|s|s.get_item("theme").ok().flatten()).as_deref()==Some("dark"));
-    let generation=RwSignal::new(0u64);
-    let prefs=move || device.get().and_then(|d|d.preferences).unwrap_or_default();
-    let update=move |change:Option<Preferences>,background:bool| {
-        if busy.get_untracked() {return;}
-        let id=generation.get_untracked()+1;
+    let device = RwSignal::new(None::<Device>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new("");
+    let seconds = RwSignal::new(0i64);
+    let allow = RwSignal::new(String::new());
+    let block = RwSignal::new(String::new());
+    let dirty = RwSignal::new(false);
+    let dark = RwSignal::new(
+        window()
+            .local_storage()
+            .ok()
+            .flatten()
+            .and_then(|s| s.get_item("theme").ok().flatten())
+            .as_deref()
+            == Some("dark"),
+    );
+    let generation = RwSignal::new(0u64);
+    let prefs = move || device.get().and_then(|d| d.preferences).unwrap_or_default();
+    let update = move |change: Option<Preferences>, background: bool| {
+        if busy.get_untracked() {
+            return;
+        }
+        let id = generation.get_untracked() + 1;
         generation.set(id);
-        let saving=change.is_some();
-        if !background { busy.set(true);error.set(""); }
+        let saving = change.is_some();
+        if !background {
+            busy.set(true);
+            error.set("");
+        }
         leptos::task::spawn_local(async move {
-            let result=request(change).await;
-            if generation.get_untracked()!=id {return;}
-            match result{
-                Ok(d)=>{
+            let result = request(change).await;
+            if generation.get_untracked() != id {
+                return;
+            }
+            match result {
+                Ok(d) => {
                     seconds.set(d.bypass_seconds);
                     if !dirty.get_untracked() || saving {
-                        let p=d.preferences.clone().unwrap_or_default();
+                        let p = d.preferences.clone().unwrap_or_default();
                         allow.set(p.allow.join("\n"));
                         block.set(p.block.join("\n"));
                         dirty.set(false);
@@ -50,26 +86,52 @@ fn Portal() -> impl IntoView {
                     device.set(Some(d));
                     error.set("");
                 }
-                Err(msg)=>error.set(msg),
+                Err(msg) => error.set(msg),
             }
             busy.set(false);
         });
     };
-    update(None,false);
-    let tick=set_interval_with_handle(move || seconds.update(|s|*s=(*s-1).max(0)),Duration::from_secs(1)).ok();
-    let poll=set_interval_with_handle(move || {
-        if !dirty.get_untracked() && error.get_untracked().is_empty() {update(None,true);}
-    },Duration::from_secs(5)).ok();
-    on_cleanup(move || {if let Some(t)=tick{t.clear();} if let Some(t)=poll{t.clear();}});
-    let disabled=move || busy.get()||device.get().is_none()||dirty.get()||!error.get().is_empty();
-    let pause=move |minutes|update(Some(Preferences{bypass_minutes:Some(minutes),..prefs()}),false);
-    let tracking=move || device.get().is_some_and(|d|d.tracking_available);
+    update(None, false);
+    let tick = set_interval_with_handle(
+        move || seconds.update(|s| *s = (*s - 1).max(0)),
+        Duration::from_secs(1),
+    )
+    .ok();
+    let poll = set_interval_with_handle(
+        move || {
+            if !dirty.get_untracked() && error.get_untracked().is_empty() {
+                update(None, true);
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(t) = tick {
+            t.clear();
+        }
+        if let Some(t) = poll {
+            t.clear();
+        }
+    });
+    let disabled =
+        move || busy.get() || device.get().is_none() || dirty.get() || !error.get().is_empty();
+    let pause = move |minutes| {
+        update(
+            Some(Preferences {
+                bypass_minutes: Some(minutes),
+                ..prefs()
+            }),
+            false,
+        )
+    };
+    let tracking = move || device.get().is_some_and(|d| d.tracking_available);
     view! {
       <div class="page" class:dark=move || dark.get()>
         <main>
           <header><strong><i></i>"DNS Controller"</strong>
             <button class="quiet" on:click=move |_|{
-                dark.update(|v|*v=!*v);
+                dark.update(|v|*v = !*v);
                 if let Ok(Some(s))=window().local_storage(){let _=s.set_item("theme",if dark.get_untracked(){"dark"}else{"light"});}
             }>{move || if dark.get(){"Light mode"}else{"Dark mode"}}</button>
           </header>

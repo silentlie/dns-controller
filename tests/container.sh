@@ -42,5 +42,41 @@ docker run -d --name "$app" --network "$net" -p 127.0.0.1:18080:8080 \
   -e DATABASE_URL="postgres://postgres:$password@$db/postgres" \
   -e PORTAL_ORIGIN="$origin" dns-controller:test
 ready
-google-chrome --headless --disable-gpu --virtual-time-budget=8000 --dump-dom "$origin" > /tmp/portal-dom.html
-grep -F 'No preference saved yet.' /tmp/portal-dom.html
+# Interact with the compiled SPA using the W3C WebDriver API.
+chromedriver --port=9515 >/tmp/dns-browser.log 2>&1 &
+driver=$!
+wd=http://127.0.0.1:9515
+session=$(curl -fsS --retry 5 --retry-connrefused --retry-delay 1 "$wd/session" --json \
+  '{"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{"args":["--headless","--window-size=390,844"]}}}}' | jq -er .value.sessionId)
+wd="$wd/session/$session"
+post() { curl -fsS "$wd/$1" --json "$2"; }
+element() { post element "$(jq -nc --arg s "$1" '{using:"css selector",value:$s}')" | jq -er '.value|to_entries[0].value'; }
+click() { post "element/$(element "$1")/click" '{}'; }
+wait_text() {
+  for i in {1..30}; do
+    if curl -fsS "$wd/source" | jq -er '.value' | grep -F "$1" >/dev/null; then return 0; fi
+    sleep 1
+  done
+  curl -fsS "$wd/source"
+  return 1
+}
+post url "{\"url\":\"$origin\"}"
+wait_text 'No preference saved yet.'
+click 'header button'
+wait_text 'Light mode'
+click '[aria-label="Ad blocking"]'
+wait_text 'Preview mode.'
+post "element/$(element 'label:last-of-type textarea')/value" '{"text":"news.example.org"}'
+wait_text 'Unsaved domain changes'
+click '.grid > section .actions button:first-child'
+wait_text 'Preview mode.'
+click '.grid > div section:last-child .actions button:first-child'
+wait_text 'Resume now'
+post refresh '{}'
+wait_text 'Resume now'
+wait_text 'Light mode'
+curl -fsS "$wd/element/$(element 'label:last-of-type textarea')/property/value" | jq -e '.value=="news.example.org"'
+click '.grid > div section:last-child .actions button'
+wait_text '15 minutes'
+curl -fsS -X DELETE "$wd"
+kill "$driver"

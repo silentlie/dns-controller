@@ -1,16 +1,52 @@
-body{margin:0;background:#f3f6f5;color:#163734;font:1rem/1.5 system-ui}
-main{max-width:36rem;margin:6vh auto;padding:1.4rem}
-header,section{display:flex;align-items:center;justify-content:space-between;gap:1rem}
-header{border-bottom:1px solid #cedbd8;padding-bottom:1rem}
-span{background:#d7ece4;color:#135646;padding:.25rem .75rem;border-radius:2rem}
-h1{margin:2rem 0 0;font-size:2.2rem;letter-spacing:-.04em}
-code,p{color:#506963}
-section{background:white;border:1px solid #d6e1df;border-radius:1rem;padding:1.4rem;margin:1.5rem 0}
-h2,section p{margin:0}h2{font-size:1.15rem}
-button{cursor:pointer;color:white;background:#165d50;border:0;padding:.65rem 1.2rem;border-radius:.6rem;font:inherit}
-button:disabled{opacity:.6;cursor:wait}
-.toggle{flex:none;background:#71827e;border-radius:2rem;padding:4px;width:58px}
-.toggle:before{content:"";display:block;background:white;border-radius:50%;width:24px;height:24px}
-.toggle[aria-checked=true]{background:#08785d}
-.toggle[aria-checked=true]:before{margin-left:auto}
-[role=status]{font-weight:600;color:#165d50}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,sans-serif}
+.page{
+  --bg:#f4f6f5;--card:#fff;--ink:#142f32;--muted:#506668;--line:#d9e3e1;
+  --accent:#106b5b;--tint:#e2f2eb;--warning:#ffe5d8;--warn-ink:#91390b;
+  min-height:100vh;background:var(--bg);color:var(--ink);padding:0 5vw 3rem
+}
+.dark{
+  color-scheme:dark;--bg:#0e191e;--card:#18292e;--ink:#edf7f5;--muted:#b2c6c9;
+  --line:#354b50;--tint:#163f38;--accent:#83e2c6;--warning:#502d1d;--warn-ink:#ffd7b6
+}
+main{max-width:990px;margin:auto}
+header,.title,.row,aside,.actions,header strong{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+header{padding:1.3rem 0;border-bottom:1px solid var(--line)}
+header strong{gap:.7rem;letter-spacing:-.03em;font-size:1.1rem}
+i{width:26px;height:29px;background:var(--accent);clip-path:polygon(50% 0,96% 17%,90% 66%,50% 100%,10% 66%,4% 17%);display:grid;place-items:center}
+i:before{content:"";width:9px;height:5px;border:solid var(--card);border-width:0 0 2px 2px;transform:translateY(-2px) rotate(-45deg)}
+.title{padding:2.4rem 0 1.5rem;flex-wrap:wrap}
+small{font-weight:750;letter-spacing:.14em;color:var(--accent);font-size:.72rem}
+h1,h2,p{margin:0}
+h1{font-size:clamp(2rem,5vw,3rem);letter-spacing:-.055em;line-height:1.17}
+h2{font-size:1.25rem;letter-spacing:-.03em;margin-bottom:.6rem}
+code{font:600 1rem monospace;border:1px solid var(--line);padding:.45rem .75rem;border-radius:.6rem}
+aside{padding:.6rem 1rem;background:var(--tint);color:var(--accent);border-radius:.8rem;font-size:.94rem;font-weight:600}
+aside span:before{content:"";display:inline-block;border-radius:50%;background:currentColor;width:8px;height:8px;margin-right:.65rem}
+.warning{background:var(--warning);color:var(--warn-ink)}
+.grid,.grid>div{display:grid;gap:1.2rem}
+.grid{grid-template-columns:1fr 1fr;margin:1.2rem 0}
+section{border:1px solid var(--line);border-radius:1rem;background:var(--card);padding:clamp(1rem,3vw,1.65rem)}
+.row{padding:1.3rem 0}
+.row+.row{border-top:1px solid var(--line);padding-bottom:0}
+p,footer{color:var(--muted);font-size:.92rem}
+button{border:none;padding:.72rem 1rem;border-radius:.65rem;background:var(--accent);color:var(--card);font:600 .93rem system-ui;cursor:pointer;min-height:44px}
+button:disabled{opacity:.55;cursor:default}
+button:enabled:hover{filter:brightness(1.12)}
+.quiet{background:transparent;color:inherit}
+header .quiet{border:1px solid var(--line)}
+.switch{background:#738488;width:52px;flex:none;padding:4px;border-radius:2rem;min-height:0}
+.switch:before{content:"";display:block;width:23px;height:23px;border-radius:50%;background:white}
+.switch[aria-checked=true]{background:#088568}
+.switch[aria-checked=true]:before{margin-left:auto}
+.actions{justify-content:flex-start;flex-wrap:wrap;margin-top:1.3rem;gap:.6rem}
+label{display:block;font-weight:600;margin-top:1rem}
+textarea{display:block;resize:vertical;width:100%;margin-top:.35rem;border:1px solid var(--line);border-radius:.65rem;padding:.65rem .85rem;background:var(--bg);color:inherit;font:1rem/1.4 monospace}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+@media(max-width:760px){
+  .grid{grid-template-columns:1fr}
+  .title{padding-top:1.5rem}
+  aside{gap:.2rem;padding:.5rem .75rem}
+  .quiet{padding:.6rem}
+  header strong{font-size:1rem}
+}

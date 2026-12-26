@@ -42,7 +42,7 @@ base="http://$(ip "$upstream"):5380/api"
 login
 # A local record makes positive answers independent of public DNS.
 api zones/create -d 'zone=policy.example.net&type=Primary' >/dev/null
-for host in optional enforced; do
+for host in optional enforced analytics custom; do
   api zones/records/add -d "zone=policy.example.net&domain=$host.policy.example.net&type=A&ipAddress=192.0.2.10&ttl=30" >/dev/null
 done
 base="http://$dns:5380/api"
@@ -149,7 +149,7 @@ EOF
     -e TRUSTED_PROXY="$gateway" -e PORTAL_ORIGIN=https://portal.lab \
     -e TECHNITIUM_URL=https://api.lab -e TECHNITIUM_TOKEN="$token" \
     -e SSL_CERT_FILE=/lab.pem -v "$tls/ca.pem:/lab.pem:ro" \
-    -e AD_DOMAINS=optional.policy.example.net dns-controller:test
+    -e TRACKING_DOMAINS=analytics.policy.example.net -e AD_DOMAINS=optional.policy.example.net dns-controller:test
   portal="http://$(ip "$net-controller"):8080"
   curl "${curl_opts[@]}" --retry-all-errors --retry 15 --retry-delay 1 "$portal/health/ready"
   device() { curl "${curl_opts[@]}" -H "X-Real-IP: $1" -H 'Origin: https://portal.lab' "$portal/api/device" "${@:2}"; }
@@ -178,6 +178,30 @@ EOF
     sleep 1
   done
   probe a optional NXDOMAIN "dns-controller-$a"
+  rules='{"block_ads":true,"block_tracking":true,"allow":["optional.policy.example.net","enforced.policy.example.net"],"block":["custom.policy.example.net"]}'
+  change() {
+    device "$a" -X PUT --json "$(jq -c --argjson duration "$1" '.bypass_minutes=$duration' <<<"$rules")" >/dev/null
+    applied "$a"
+  }
+  change 0
+  probe a optional NOERROR
+  probe a enforced NXDOMAIN "dns-controller-$a"
+  probe a analytics NXDOMAIN "dns-controller-$a"
+  probe a custom NXDOMAIN "dns-controller-$a"
+  probe b custom NOERROR
+  change 15
+  device "$a" | jq -e '.bypass_seconds > 0 and .bypass_seconds <= 900'
+  probe a enforced NXDOMAIN default
+  probe a custom NOERROR
+  probe a analytics NOERROR
+  # Advance the deadline only in this disposable lab.
+  docker exec "$net-db" psql -U postgres -v ON_ERROR_STOP=1 -c "UPDATE devices SET bypass_until=now()-interval '1 second' WHERE ipv4='$a'"
+  applied "$a"
+  probe a custom NXDOMAIN "dns-controller-$a"
+  change 60
+  probe a custom NOERROR
+  change 0
+  probe a analytics NXDOMAIN "dns-controller-$a"
   save "$a" false
   applied "$a"
   check NOERROR

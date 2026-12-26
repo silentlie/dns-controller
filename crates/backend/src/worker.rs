@@ -26,16 +26,16 @@ pub fn domains(value: &str) -> Result<Vec<String>> {
     Ok(result)
 }
 
-pub async fn run(pool: PgPool, client: Client, ads: Vec<String>, tracking:Vec<String>) {
+pub async fn run(pool: PgPool, client: Client, ads: Vec<String>, tracking: Vec<String>) {
     loop {
-        if cycle(&pool, &client, &ads,&tracking).await.is_err() {
+        if cycle(&pool, &client, &ads, &tracking).await.is_err() {
             eprintln!("DNS reconciliation unavailable, retrying");
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
-async fn cycle(pool: &PgPool, client: &Client, ads: &[String],tracking:&[String]) -> Result<()> {
+async fn cycle(pool: &PgPool, client: &Client, ads: &[String], tracking: &[String]) -> Result<()> {
     let mut tx = pool.begin().await?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(425037601)")
         .fetch_one(&mut *tx)
@@ -57,9 +57,9 @@ async fn cycle(pool: &PgPool, client: &Client, ads: &[String],tracking:&[String]
         let before = client.read().await?;
         let mut after = before.clone();
         for rule in &devices {
-            let ip=rule.address.parse::<Ipv4Addr>()?;
-            let optional=rule.optional(ads,tracking);
-            valid.push(policy::reconcile(&mut after,ip,!optional.is_empty(),&optional).is_ok());
+            let ip = rule.address.parse::<Ipv4Addr>()?;
+            let optional = rule.optional(ads, tracking);
+            valid.push(policy::reconcile(&mut after, ip, !optional.is_empty(), &optional).is_ok());
         }
         client.apply(&before, &after).await
     }
@@ -81,25 +81,37 @@ async fn cycle(pool: &PgPool, client: &Client, ads: &[String],tracking:&[String]
     Ok(())
 }
 
-#[derive(sqlx::FromRow,Default)]
+#[derive(sqlx::FromRow, Default)]
 struct Rule {
-    address:String,
-    revision:i64,
-    block_ads:bool,
-    block_tracking:bool,
-    paused:bool,
-    block_domains:Vec<String>,
-    allow_domains:Vec<String>,
+    address: String,
+    revision: i64,
+    block_ads: bool,
+    block_tracking: bool,
+    paused: bool,
+    block_domains: Vec<String>,
+    allow_domains: Vec<String>,
 }
 
 impl Rule {
-    fn optional(&self,ads:&[String],tracking:&[String])->Vec<String> {
-        if self.paused {return vec![];}
-        let mut domains=self.block_domains.clone();
-        if self.block_ads {domains.extend_from_slice(ads);}
-        if self.block_tracking {domains.extend_from_slice(tracking);}
+    fn optional(&self, ads: &[String], tracking: &[String]) -> Vec<String> {
+        if self.paused {
+            return vec![];
+        }
+        let mut domains = self.block_domains.clone();
+        if self.block_ads {
+            domains.extend_from_slice(ads);
+        }
+        if self.block_tracking {
+            domains.extend_from_slice(tracking);
+        }
         // Never insert personal exceptions into the inherited allowlist.
-        domains.retain(|d|!self.allow_domains.iter().any(|a|d==a||d.strip_suffix(a).is_some_and(|prefix|prefix.ends_with('.'))));
+        domains.retain(|d| {
+            !self.allow_domains.iter().any(|a| {
+                d == a
+                    || d.strip_suffix(a)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        });
         domains.sort();
         domains.dedup();
         domains
@@ -111,11 +123,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exceptions_are_label_scoped_and_pause_preserves_choices(){
-        let mut rule=Rule{block_ads:true,block_tracking:true,allow_domains:vec!["ads.test".into()],block_domains:vec!["myads.test".into()],..Default::default()};
-        assert_eq!(rule.optional(&["x.ads.test".into()],&["tracker.test".into()]),["myads.test","tracker.test"]);
-        rule.paused=true;
-        assert!(rule.optional(&[],&["tracker.test".into()]).is_empty());
+    fn exceptions_are_label_scoped_and_pause_preserves_choices() {
+        let mut rule = Rule {
+            block_ads: true,
+            block_tracking: true,
+            allow_domains: vec!["ads.test".into()],
+            block_domains: vec!["myads.test".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            rule.optional(&["x.ads.test".into()], &["tracker.test".into()]),
+            ["myads.test", "tracker.test"]
+        );
+        rule.paused = true;
+        assert!(rule.optional(&[], &["tracker.test".into()]).is_empty());
         assert!(rule.block_tracking);
     }
 }
