@@ -14,7 +14,7 @@ password=$(openssl rand -hex 24)
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 docker run -d --name "$upstream" --network "$net" -e DNS_SERVER_DOMAIN=source.test \
   -e DNS_SERVER_ADMIN_PASSWORD="$password" technitium/dns-server:latest
-docker run -d -e DNS_SERVER_FORWARDERS="$(ip "$upstream")" -e DNS_SERVER_DNSSEC_VALIDATION=false --name "$server" --network "$net" -e DNS_SERVER_DOMAIN=lab.test \
+docker run -d -e DNS_SERVER_FORWARDERS="$(ip "$upstream")" --name "$server" --network "$net" -e DNS_SERVER_DOMAIN=lab.test \
   -e DNS_SERVER_ADMIN_PASSWORD="$password" technitium/dns-server:latest
 for client in a b; do
   docker run -d --name "$net-$client" --network "$net" alpine:3.22 sleep 600
@@ -25,7 +25,7 @@ b=$(ip "$net-b")
 subnet=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$net")
 curl_opts=(-fsS --noproxy '*' --max-time 60)
 login() {
-token=$(curl "${curl_opts[@]}" --retry 10 --retry-delay 2 --retry-connrefused \
+  token=$(curl "${curl_opts[@]}" --retry 10 --retry-delay 2 --retry-connrefused \
   "$base/user/login" -d user=admin -d "pass=$password" | jq -er '.token')
 }
 api() {
@@ -37,12 +37,14 @@ api() {
 base="http://$(ip "$upstream"):5380/api"
 login
 # A local record makes positive answers independent of public DNS.
-api zones/create -d 'zone=policy.test&type=Primary' >/dev/null
+api zones/create -d 'zone=policy.example.net&type=Primary' >/dev/null
 for host in optional enforced; do
-  api zones/records/add -d "zone=policy.test&domain=$host.policy.test&type=A&ipAddress=192.0.2.10&ttl=30" >/dev/null
+  api zones/records/add -d "zone=policy.example.net&domain=$host.policy.example.net&type=A&ipAddress=192.0.2.10&ttl=30" >/dev/null
 done
 base="http://$dns:5380/api"
 login
+# Unsigned synthetic records exist only on the lab's upstream.
+api settings/set -d "dnssecValidation=false&forwarders=$(ip "$upstream")" >/dev/null
 name='Advanced Blocking'
 app=$(api apps/listStoreApps | jq -ec '.storeApps[] | select(.name=="Advanced Blocking")')
 echo "Testing $name $(jq -r .version <<<"$app")"
@@ -56,13 +58,13 @@ put() {
 baseline=$(get | jq -c --arg net "$subnet" '
   .enableBlocking=true | .localEndPointGroupMap={} | .networkGroupMap={($net):"default"} |
   .groups=[.groups[0] | .name="default" | .enableBlocking=true | .blockAsNxDomain=true |
-  .blocked=["enforced.policy.test"] | .allowed=[] | .blockedRegex=[] | .allowedRegex=[] |
+  .blocked=["enforced.policy.example.net"] | .allowed=[] | .blockedRegex=[] | .allowedRegex=[] |
   with_entries(if (.key|endswith("Urls")) then .value=[] else . end)]')
 put "$baseline"
 probe() {
   local pid result
   pid=$(docker inspect -f '{{.State.Pid}}' "$net-$1")
-  result=$(sudo nsenter -t "$pid" -n dig @"$dns" "$2.policy.test." A +time=2 +tries=1 +noall +comments +answer)
+  result=$(sudo nsenter -t "$pid" -n dig @"$dns" "$2.policy.example.net." A +time=2 +tries=1 +noall +comments +answer +authority)
   echo "$1 $2 expected $3: $result"
   grep -q "status: $3," <<<"$result"
   if [[ $3 == NOERROR ]]; then grep -q '192\.0\.2\.10$' <<<"$result"; fi
@@ -76,7 +78,7 @@ check() {
 check NOERROR
 desired=$(get | jq -c --arg ip "$a" '
   .networkGroupMap[$ip]="device-a" |
-  .groups += [ .groups[0] | .name="device-a" | .blocked+=["optional.policy.test"] ]')
+  .groups += [ .groups[0] | .name="device-a" | .blocked+=["optional.policy.example.net"] ]')
 # Simulate an administrator committing a change after our read.
 admin=$(jq -c '.blockingAnswerTtl=41' <<<"$baseline")
 put "$admin"
