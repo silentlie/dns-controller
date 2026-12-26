@@ -9,3 +9,4 @@ dns-controller-shared.workspace = true
 serde.workspace = true
 leptos = { version = "0.8", features = ["csr"] }
 gloo-net = "0.6"
+web-sys = { version = "0.3", features = ["Window", "Storage"] }

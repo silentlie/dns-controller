@@ -19,6 +19,8 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 #[derive(Clone)]
 struct App {
     pool: PgPool,
+    tracking: bool,
+    enforcement: bool,
     proxy: Option<Ipv4Addr>,
     origin: HeaderValue,
     dns: Option<technitium::Client>,
@@ -64,30 +66,41 @@ async fn read(
     headers: HeaderMap,
 ) -> Result<Json<Device>, Error> {
     let address = address(peer, &headers, app.proxy)?;
-    let row = sqlx::query_as::<_, (bool, String)>(
-        "SELECT block_ads, apply_status FROM devices WHERE ipv4 = $1::text::inet",
-    )
-    .bind(&address)
-    .fetch_optional(&app.pool)
-    .await
-    .map_err(|_| UNAVAILABLE)?;
-    let (preferences, status) = match row {
-        None => (None, None),
-        Some((block_ads, state)) => (
-            Some(Preferences { block_ads }),
-            Some(match state.as_str() {
-                "pending" => ApplyStatus::Pending,
-                "applied" => ApplyStatus::Applied,
-                "failed" => ApplyStatus::Failed,
-                _ => return Err(UNAVAILABLE),
-            }),
-        ),
-    };
-    Ok(Json(Device {
-        address,
-        preferences,
-        status,
-    }))
+    lookup(&app,address).await
+}
+
+async fn lookup(app:&App,address:String)->Result<Json<Device>,Error>{
+    type Row = (bool,bool,Vec<String>,Vec<String>,i64,String);
+    let row = sqlx::query_as::<_,Row>(
+        "SELECT block_ads,block_tracking,allow_domains,block_domains,
+        greatest(0,ceil(extract(epoch from bypass_until-now())))::bigint,
+        CASE WHEN bypass_until<=now() THEN 'pending' ELSE apply_status END
+        FROM devices WHERE ipv4=$1::text::inet")
+        .bind(&address).fetch_optional(&app.pool).await.map_err(|_|UNAVAILABLE)?;
+    let mut device=Device{address,preferences:None,status:None,bypass_seconds:0,
+        tracking_available:app.tracking,enforcement:app.enforcement};
+    if let Some((block_ads,block_tracking,allow,block,seconds,state))=row{
+        device.preferences=Some(Preferences{block_ads,block_tracking,allow,block,bypass_minutes:None});
+        device.bypass_seconds=seconds;
+        device.status=Some(match state.as_str(){
+            "applied"=>ApplyStatus::Applied,
+            "failed"=>ApplyStatus::Failed,
+            _=>ApplyStatus::Pending,
+        });
+    }
+    Ok(Json(device))
+}
+
+fn normalize(list:&[String])->Result<Vec<String>,Error>{
+    if list.len()>100 {return Err(StatusCode::BAD_REQUEST);}
+    let mut result=Vec::new();
+    for value in list {
+        if value.contains(',') || value.trim().parse::<Ipv4Addr>().is_ok(){return Err(StatusCode::BAD_REQUEST);}
+        result.extend(worker::domains(value).map_err(|_|StatusCode::BAD_REQUEST)?);
+    }
+    result.sort();
+    result.dedup();
+    Ok(result)
 }
 
 async fn save(
@@ -100,14 +113,21 @@ async fn save(
         return Err(StatusCode::FORBIDDEN);
     }
     let address = address(peer, &headers, app.proxy)?;
-    sqlx::query("INSERT INTO devices (ipv4, block_ads) VALUES ($1::text::inet, $2)
-        ON CONFLICT (ipv4) DO UPDATE SET revision=devices.revision+1, block_ads=EXCLUDED.block_ads, apply_status='pending', updated_at=now()")
-        .bind(&address).bind(prefs.block_ads).execute(&app.pool).await.map_err(|_| UNAVAILABLE)?;
-    Ok(Json(Device {
-        address,
-        preferences: Some(prefs),
-        status: Some(ApplyStatus::Pending),
-    }))
+    if !matches!(prefs.bypass_minutes,None|Some(0|15|60)) || (prefs.block_tracking && !app.tracking) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let allow=normalize(&prefs.allow)?;
+    let block=normalize(&prefs.block)?;
+    if allow.iter().any(|d|block.contains(d)){return Err(StatusCode::BAD_REQUEST);}
+    sqlx::query("INSERT INTO devices (ipv4,block_ads,block_tracking,allow_domains,block_domains,bypass_until)
+        VALUES ($1::text::inet,$2,$3,$4,$5,CASE WHEN $6::int>0 THEN now()+make_interval(mins=>$6::int) END)
+        ON CONFLICT (ipv4) DO UPDATE SET revision=devices.revision+1, block_ads=EXCLUDED.block_ads,
+        block_tracking=EXCLUDED.block_tracking,allow_domains=EXCLUDED.allow_domains,block_domains=EXCLUDED.block_domains,
+        bypass_until=CASE WHEN $6::int IS NULL THEN devices.bypass_until ELSE EXCLUDED.bypass_until END,
+        apply_status='pending', updated_at=now()")
+        .bind(&address).bind(prefs.block_ads).bind(prefs.block_tracking).bind(allow).bind(block).bind(prefs.bypass_minutes)
+        .execute(&app.pool).await.map_err(|_|UNAVAILABLE)?;
+    lookup(&app,address).await
 }
 
 async fn ready(State(app): State<App>) -> StatusCode {
@@ -129,7 +149,10 @@ async fn main() -> anyhow::Result<()> {
         .connect(&env::var("DATABASE_URL")?)
         .await?;
     sqlx::migrate!().run(&pool).await?;
+    let tracking=env::var("TRACKING_DOMAINS").ok().map(|v|worker::domains(&v)).transpose()?.unwrap_or_default();
     let app = App {
+        tracking: !tracking.is_empty(),
+        enforcement: env::var("AD_DOMAINS").is_ok(),
         pool,
         proxy: env::var("TRUSTED_PROXY")
             .ok()
@@ -146,7 +169,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(worker::run(
             app.pool.clone(),
             client,
-            worker::domains(&domains)?,
+            worker::domains(&domains)?,tracking,
         ));
     }
     let routes = Router::new()

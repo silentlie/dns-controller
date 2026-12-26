@@ -15,15 +15,25 @@ pub fn filtering_enabled(enforced: bool, selected: bool, bypass_active: bool) ->
     enforced || (selected && !bypass_active)
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
     pub block_ads: bool,
+    #[serde(default)]
+    pub block_tracking: bool,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub block: Vec<String>,
+    pub bypass_minutes: Option<i32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     pub address: String,
+    pub bypass_seconds: i64,
+    pub tracking_available: bool,
+    pub enforcement: bool,
     pub preferences: Option<Preferences>,
     pub status: Option<ApplyStatus>,
 }
