@@ -15,6 +15,19 @@ pub fn filtering_enabled(enforced: bool, selected: bool, bypass_active: bool) ->
     enforced || (selected && !bypass_active)
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preferences {
+    pub block_ads: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Device {
+    pub address: String,
+    pub preferences: Option<Preferences>,
+    pub status: Option<ApplyStatus>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31,17 +44,4 @@ mod tests {
         assert!(!filtering_enabled(false, true, true));
         assert!(!filtering_enabled(false, false, false));
     }
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Preferences {
-    pub block_ads: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Device {
-    pub address: String,
-    pub preferences: Option<Preferences>,
-    pub status: Option<ApplyStatus>,
 }

@@ -14,8 +14,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: |
-          cargo +stable fmt --all
-          for f in crates/*/src/*.rs; do echo "FILE:$f"; sed 's/^/SRC:/' "$f"; done
+      - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable test --locked --workspace

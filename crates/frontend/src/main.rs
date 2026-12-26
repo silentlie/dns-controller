@@ -5,9 +5,18 @@ use leptos::prelude::*;
 async fn request(change: Option<bool>) -> Result<Device, ()> {
     let response = match change {
         None => Request::get("/api/device").send().await,
-        Some(block_ads) => Request::put("/api/device").json(&Preferences { block_ads }).map_err(|_| ())?.send().await,
-    }.map_err(|_| ())?;
-    if !response.ok() { return Err(()); }
+        Some(block_ads) => {
+            Request::put("/api/device")
+                .json(&Preferences { block_ads })
+                .map_err(|_| ())?
+                .send()
+                .await
+        }
+    }
+    .map_err(|_| ())?;
+    if !response.ok() {
+        return Err(());
+    }
     response.json().await.map_err(|_| ())
 }
 
@@ -28,7 +37,12 @@ fn Portal() -> impl IntoView {
         });
     };
     update(None);
-    let selected = move || device.get().and_then(|d| d.preferences).is_some_and(|p| p.block_ads);
+    let selected = move || {
+        device
+            .get()
+            .and_then(|d| d.preferences)
+            .is_some_and(|p| p.block_ads)
+    };
     view! {
         <main>
             <header><strong>"DNS / Controller"</strong><span>"Preview"</span></header>
