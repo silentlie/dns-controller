@@ -37,12 +37,23 @@ fn Portal() -> impl IntoView {
         });
     };
     update(None);
-    let timer = set_interval_with_handle(move || {
-        if !busy.get_untracked() && !error.get_untracked() && device.get_untracked().is_some_and(|d| d.status.is_some()) {
-            update(None);
+    let timer = set_interval_with_handle(
+        move || {
+            if !busy.get_untracked()
+                && !error.get_untracked()
+                && device.get_untracked().is_some_and(|d| d.status.is_some())
+            {
+                update(None);
+            }
+        },
+        std::time::Duration::from_secs(5),
+    )
+    .ok();
+    on_cleanup(move || {
+        if let Some(handle) = timer {
+            handle.clear();
         }
-    },std::time::Duration::from_secs(5)).ok();
-    on_cleanup(move || { if let Some(handle)=timer { handle.clear(); } });
+    });
     let selected = move || {
         device
             .get()

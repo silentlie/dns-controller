@@ -1,5 +1,5 @@
 name: Container integration
-on: workflow_dispatch
+on: [push, pull_request]
 permissions:
   contents: read
 jobs:
@@ -19,3 +19,4 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: bash tests/container.sh
+      - run: WITH_CONTROLLER=1 bash tests/technitium.sh

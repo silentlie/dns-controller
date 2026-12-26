@@ -139,8 +139,15 @@ async fn main() -> anyhow::Result<()> {
         dns: technitium::Client::configured()?,
     };
     if let Ok(domains) = env::var("AD_DOMAINS") {
-        let client = app.dns.clone().ok_or_else(||anyhow::anyhow!("AD_DOMAINS requires Technitium credentials"))?;
-        tokio::spawn(worker::run(app.pool.clone(),client,worker::domains(&domains)?));
+        let client = app
+            .dns
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("AD_DOMAINS requires Technitium credentials"))?;
+        tokio::spawn(worker::run(
+            app.pool.clone(),
+            client,
+            worker::domains(&domains)?,
+        ));
     }
     let routes = Router::new()
         .route("/health/ready", get(ready))

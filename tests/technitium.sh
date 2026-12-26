@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Disposable Linux Docker lab only. No host ports, persistent volumes or external API targets.
 set -euo pipefail
-net="dns-test-$$"
+tls=""
+net="dns-test-$"
 server="$net-server"
 upstream="$net-upstream"
 cleanup() {
+  docker logs "$net-controller" 2>/dev/null || true
+  docker rm -fv "$net-controller" "$net-db" "$net-tls" >/dev/null 2>&1 || true
+  if [[ -n ${tls:-} ]]; then rm -f "$tls"/{ca.key,ca.srl,ca.pem,server.crt,server.csr,server.key,site.conf,ext}; rmdir "$tls"; fi
   docker rm -fv "$upstream" "$server" "$net-a" "$net-b" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null || true
 }
@@ -17,7 +21,7 @@ docker run -d --name "$upstream" --network "$net" -e DNS_SERVER_DOMAIN=source.te
 docker run -d -e DNS_SERVER_FORWARDERS="$(ip "$upstream")" --name "$server" --network "$net" -e DNS_SERVER_DOMAIN=lab.test \
   -e DNS_SERVER_ADMIN_PASSWORD="$password" technitium/dns-server:latest
 for client in a b; do
-  docker run -d --name "$net-$client" --network "$net" alpine:3.22 sleep 600
+  docker run -d --name "$net-$client" --network "$net" alpine:3.22 sleep 900
 done
 dns=$(ip "$server")
 a=$(ip "$net-a")
@@ -112,3 +116,71 @@ put "$admin"
 check NOERROR
 put "$baseline"
 echo "Verified $a override, $b subnet default, enforced filtering and restore"
+
+# Optional Phase 2 test: drive the actual application through its HTTP API.
+if [[ ${WITH_CONTROLLER:-0} == 1 ]]; then
+  tls=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=LabCA -days 1 \
+    -keyout "$tls/ca.key" -out "$tls/ca.pem" 2>/dev/null
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=api.lab \
+    -keyout "$tls/server.key" -out "$tls/server.csr" 2>/dev/null
+  echo 'subjectAltName=DNS:api.lab' > "$tls/ext"
+  openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" \
+    -CAcreateserial -out "$tls/server.crt" -days 1 -extfile "$tls/ext"
+  cat > "$tls/site.conf" <<EOF
+server {
+  listen 443 ssl;
+  ssl_certificate /etc/nginx/server.crt;
+  ssl_certificate_key /etc/nginx/server.key;
+  location / { proxy_pass http://$dns:5380; }
+}
+EOF
+  docker run -d --network "$net" --network-alias api.lab --name "$net-tls" \
+    -v "$tls/server.crt:/etc/nginx/server.crt:ro" -v "$tls/server.key:/etc/nginx/server.key:ro" \
+    -v "$tls/site.conf:/etc/nginx/conf.d/default.conf:ro" nginx:alpine
+  docker run -d --network "$net" --name "$net-db" -e POSTGRES_PASSWORD="$password" postgres:17
+  for i in {1..40}; do
+    if docker exec "$net-db" pg_isready -h 127.0.0.1 -U postgres; then break; fi
+    sleep 1
+  done
+  gateway=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$net")
+  docker run -d --network "$net" --name "$net-controller" \
+    -e DATABASE_URL="postgres://postgres:$password@$net-db/postgres" \
+    -e TRUSTED_PROXY="$gateway" -e PORTAL_ORIGIN=https://portal.lab \
+    -e TECHNITIUM_URL=https://api.lab -e TECHNITIUM_TOKEN="$token" \
+    -e SSL_CERT_FILE=/lab.pem -v "$tls/ca.pem:/lab.pem:ro" \
+    -e AD_DOMAINS=optional.policy.example.net dns-controller:test
+  portal="http://$(ip "$net-controller"):8080"
+  curl "${curl_opts[@]}" --retry-all-errors --retry 15 --retry-delay 1 "$portal/health/ready"
+  device() { curl "${curl_opts[@]}" -H "X-Real-IP: $1" -H 'Origin: https://portal.lab' "$portal/api/device" "${@:2}"; }
+  save() { device "$1" -X PUT --json "{\"block_ads\":$2}" | jq -e '.status=="pending"'; }
+  applied() {
+    for i in {1..35}; do
+      if device "$1" | jq -e '.status=="applied"' >/dev/null; then return; fi
+      sleep 1
+    done
+    device "$1"
+    return 1
+  }
+  save "$a" true & first=$!
+  save "$b" false
+  wait "$first"
+  applied "$a"
+  applied "$b"
+  probe a optional NXDOMAIN "dns-controller-$a"
+  probe a enforced NXDOMAIN "dns-controller-$a"
+  probe b optional NOERROR
+  probe b enforced NXDOMAIN default
+  # Simulate drift and an independent administrator edit.
+  put "$admin"
+  for i in {1..30}; do
+    if get | jq -e --arg ip "$a" '.networkGroupMap[$ip]!=null' >/dev/null; then break; fi
+    sleep 1
+  done
+  probe a optional NXDOMAIN "dns-controller-$a"
+  save "$a" false
+  applied "$a"
+  check NOERROR
+  jq -e --argjson expected "$admin" '.==$expected' <<<"$(get)" >/dev/null
+  echo "Verified Rust controller apply, isolation, drift repair and opt-out"
+fi
