@@ -81,7 +81,7 @@ mod tests {
     #[tokio::test]
     async fn requests_app_with_bearer_token() {
         let router = Router::new().route("/api/apps/config/get", get(|headers: HeaderMap, uri: axum::http::Uri| async move {
-            assert_eq!(headers["authorization"], "***");
+            assert_eq!(headers["authorization"], "Bearer fixture");
             assert_eq!(uri.query(), Some("name=Advanced+Blocking"));
             Json(serde_json::json!({"status":"ok","response":{"config":r#"{"groups":[],"networkGroupMap":{}}"#}}))
         }));
