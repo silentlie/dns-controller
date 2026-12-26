@@ -3,6 +3,7 @@
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -76,17 +77,25 @@ with sync_playwright() as pw:
         if engine == pw.chromium:
             session = context.new_cdp_session(page)
             assert session.send("Page.getAppManifest")["errors"] == []
-            context.set_offline(True)
+        # Stop the server itself so the worker and page both lose connectivity.
+        docker("stop", "-t", "1", container)
+        try:
             page.reload()
+            print("Disconnected:", page.locator("body").inner_text()[:160])
             page.get_by_role("heading", name="DNS Controller is offline").wait_for()
             assert page.locator("textarea, input, button").count() == 0
             assert page.evaluate("""async () => {
                 try { await fetch('/api/device'); return false; } catch { return true; }
             }""")
-            context.set_offline(False)
-            page.get_by_role("link", name="Try again").click()
-            page.get_by_text("Preview mode.", exact=False).wait_for()
-            check_cache(page)
+        finally:
+            docker("start", container)
+        for _ in range(20):
+            if subprocess.run(["curl", "-fsS", origin + "/health/ready"]).returncode == 0:
+                break
+            time.sleep(1)
+        page.get_by_role("link", name="Try again").click()
+        page.get_by_text("Preview mode.", exact=False).wait_for()
+        check_cache(page)
         if not profile:
             check_update(context, page)
         print("Verified", engine.name, profile or "desktop")
