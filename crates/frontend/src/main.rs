@@ -37,6 +37,12 @@ fn Portal() -> impl IntoView {
         });
     };
     update(None);
+    let timer = set_interval_with_handle(move || {
+        if !busy.get_untracked() && !error.get_untracked() && device.get_untracked().is_some_and(|d| d.status.is_some()) {
+            update(None);
+        }
+    },std::time::Duration::from_secs(5)).ok();
+    on_cleanup(move || { if let Some(handle)=timer { handle.clear(); } });
     let selected = move || {
         device
             .get()
@@ -45,7 +51,7 @@ fn Portal() -> impl IntoView {
     };
     view! {
         <main>
-            <header><strong>"DNS / Controller"</strong><span>"Preview"</span></header>
+            <header><strong>"DNS / Controller"</strong><span>"Per device"</span></header>
             <h1>"This device"</h1>
             <code>{move || device.get().map(|d| d.address).unwrap_or_default()}</code>
             <section>
@@ -56,16 +62,16 @@ fn Portal() -> impl IntoView {
                     on:click=move |_| update(Some(!selected()))></button>
             </section>
             <p role="status">{move || {
-                if busy.get() { "Syncing preferences…" }
+                if busy.get() && device.get().is_none() { "Syncing preferences…" }
                 else if error.get() { "Could not confirm settings. Refresh to check." }
                 else { match device.get().and_then(|d| d.status) {
                     Some(ApplyStatus::Pending) => "Saved. DNS enforcement is pending.",
-                    Some(ApplyStatus::Failed) => "DNS update failed.",
-                    Some(ApplyStatus::Applied) => "Applied.",
+                    Some(ApplyStatus::Failed) => "Could not verify the DNS update. Retrying.",
+                    Some(ApplyStatus::Applied) => "Configuration verified.",
                     None => "No preference saved yet.",
                 }}
             }}</p>
-            <p>"Preview only. Saving here does not change DNS filtering yet."</p>
+            <p>"Administrator protections remain in effect. Cached DNS answers may take time to expire."</p>
             <button disabled=move || busy.get() on:click=move |_| update(None)>"Refresh"</button>
         </main>
     }

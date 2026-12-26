@@ -48,6 +48,10 @@ impl Client {
     }
 
     pub async fn check(&self) -> Result<()> {
+        self.read().await.map(|_| ())
+    }
+
+    pub async fn read(&self) -> Result<serde_json::Value> {
         let result = self
             .http
             .get(self.endpoint.clone())
@@ -69,6 +73,32 @@ impl Client {
             config["groups"].is_array() && config["networkGroupMap"].is_object(),
             "Unexpected app config"
         );
+        Ok(config)
+    }
+
+    async fn write(&self, value: &serde_json::Value) -> Result<()> {
+        let response = self.http.post(self.endpoint.join("set")?)
+            .bearer_auth(&self.token)
+            .query(&[("name","Advanced Blocking")])
+            .form(&[("config",value.to_string())])
+            .send().await?.error_for_status()?.json::<serde_json::Value>().await?;
+        ensure!(response["status"]=="ok","set rejected");
+        Ok(())
+    }
+
+    pub async fn apply(&self, before: &serde_json::Value, after: &serde_json::Value) -> Result<()> {
+        if before == after { return Ok(()); }
+        ensure!(self.read().await? == *before, "stale snapshot");
+        let sent = self.write(after).await;
+        let observed = self.read().await?;
+        // Never restore over an unknown third-party edit.
+        ensure!(observed == *after, "configuration diverged");
+        if sent.is_err() {
+            ensure!(self.read().await? == *after, "rollback conflict");
+            self.write(before).await?;
+            ensure!(self.read().await? == *before, "rollback verification failed");
+            anyhow::bail!("write failed and was rolled back");
+        }
         Ok(())
     }
 }
@@ -77,6 +107,37 @@ impl Client {
 mod tests {
     use super::*;
     use axum::{Json, Router, http::HeaderMap, routing::get};
+
+    #[tokio::test]
+    async fn rolls_back_only_after_confirming_failed_write_landed() {
+        use std::sync::{Arc,Mutex};
+        use axum::{Form,routing::post};
+        let before=serde_json::json!({"groups":[],"networkGroupMap":{}});
+        let after=serde_json::json!({"groups":[{}],"networkGroupMap":{}});
+        let data=Arc::new(Mutex::new(before.clone()));
+        let reader=data.clone();
+        let writer=data.clone();
+        let router=Router::new()
+            .route("/get",get(move || async move {
+                let config=reader.lock().unwrap().to_string();
+                Json(serde_json::json!({"status":"ok","response":{"config":config}}))
+            }))
+            .route("/set",post(move |Form(body):Form<Config>| async move {
+                let value:serde_json::Value=serde_json::from_str(&body.config).unwrap();
+                let rejected=value["groups"][0].is_object();
+                *writer.lock().unwrap()=value;
+                Json(serde_json::json!({"status":if rejected {"error"} else {"ok"}}))
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let task=tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let client=Client{ http:reqwest::Client::new(),endpoint:format!("http://{addr}/get").parse().unwrap(),token:"fixture".into() };
+        let err=client.apply(&before,&after).await.unwrap_err();
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(*data.lock().unwrap(),before);
+        assert!(client.apply(&after,&before).await.is_err());
+        task.abort();
+    }
 
     #[tokio::test]
     async fn requests_app_with_bearer_token() {

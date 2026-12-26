@@ -1,4 +1,6 @@
+mod policy;
 mod technitium;
+mod worker;
 
 use axum::{
     Json, Router,
@@ -99,7 +101,7 @@ async fn save(
     }
     let address = address(peer, &headers, app.proxy)?;
     sqlx::query("INSERT INTO devices (ipv4, block_ads) VALUES ($1::text::inet, $2)
-        ON CONFLICT (ipv4) DO UPDATE SET block_ads=EXCLUDED.block_ads, apply_status='pending', updated_at=now()")
+        ON CONFLICT (ipv4) DO UPDATE SET revision=devices.revision+1, block_ads=EXCLUDED.block_ads, apply_status='pending', updated_at=now()")
         .bind(&address).bind(prefs.block_ads).execute(&app.pool).await.map_err(|_| UNAVAILABLE)?;
     Ok(Json(Device {
         address,
@@ -136,6 +138,10 @@ async fn main() -> anyhow::Result<()> {
         origin: env::var("PORTAL_ORIGIN")?.parse()?,
         dns: technitium::Client::configured()?,
     };
+    if let Ok(domains) = env::var("AD_DOMAINS") {
+        let client = app.dns.clone().ok_or_else(||anyhow::anyhow!("AD_DOMAINS requires Technitium credentials"))?;
+        tokio::spawn(worker::run(app.pool.clone(),client,worker::domains(&domains)?));
+    }
     let routes = Router::new()
         .route("/health/ready", get(ready))
         .route("/api/device", get(read).put(save))

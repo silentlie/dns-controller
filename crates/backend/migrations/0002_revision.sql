@@ -1,0 +1,1 @@
+ALTER TABLE devices ADD COLUMN revision bigint NOT NULL DEFAULT 1;
