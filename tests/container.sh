@@ -83,3 +83,6 @@ click '.grid > div section:last-child .actions button'
 wait_text '15 minutes'
 curl -fsS -X DELETE "$wd"
 kill "$driver"
+if [[ ${WITH_PWA:-0} == 1 ]]; then
+  python3 tests/pwa.py "$origin" "$app"
+fi

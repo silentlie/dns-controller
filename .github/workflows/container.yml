@@ -18,5 +18,11 @@ jobs:
           tags: dns-controller:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - run: bash tests/container.sh
+      - name: Install browser test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browsers"
+          "$RUNNER_TEMP/browsers/bin/pip" install playwright==1.55.0
+          "$RUNNER_TEMP/browsers/bin/playwright" install --with-deps webkit
+          echo "$RUNNER_TEMP/browsers/bin" >> "$GITHUB_PATH"
+      - run: WITH_PWA=1 bash tests/container.sh
       - run: WITH_CONTROLLER=1 bash tests/technitium.sh
