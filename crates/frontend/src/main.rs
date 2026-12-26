@@ -3,11 +3,24 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 use std::time::Duration;
 
-async fn request(change: Option<Preferences>) -> Result<Device, &'static str> {
+const MOVED: &str = "Your network address changed. Discard your draft or return to the original network and refresh.";
+
+async fn request(
+    change: Option<Preferences>,
+    address: String,
+    signal: &web_sys::AbortSignal,
+) -> Result<Device, &'static str> {
     let response = match change {
-        None => Request::get("/api/device").send().await,
+        None => {
+            Request::get("/api/device")
+                .abort_signal(Some(signal))
+                .send()
+                .await
+        }
         Some(prefs) => {
             Request::put("/api/device")
+                .header("X-Expected-Address", &address)
+                .abort_signal(Some(signal))
                 .json(&prefs)
                 .map_err(|_| "Could not encode settings.")?
                 .send()
@@ -15,7 +28,13 @@ async fn request(change: Option<Preferences>) -> Result<Device, &'static str> {
         }
     }
     .map_err(|_| "Connection lost. Check your network and refresh.")?;
-    if response.status() == 400 {
+    if response.status() == 409 {
+        return Err(MOVED);
+    }
+    if response.status() == 403 {
+        return Err("Access denied. Connect to your home network and refresh.");
+    }
+    if response.status() == 400 || response.status() == 413 {
         return Err(
             "Check domain names. Use up to 100 per list, without URLs or duplicates across lists.",
         );
@@ -57,24 +76,48 @@ fn Portal() -> impl IntoView {
             == Some("dark"),
     );
     let generation = RwSignal::new(0u64);
-    let prefs = move || device.get().and_then(|d| d.preferences).unwrap_or_default();
+    let polling = RwSignal::new(false);
+    let saved = move || device.get().and_then(|d| d.preferences).unwrap_or_default();
+    let tracking = move || device.with(|d| d.as_ref().is_some_and(|d| d.tracking_available));
+    let prefs = move || {
+        let mut prefs = saved();
+        prefs.block_tracking &= tracking();
+        prefs
+    };
     let update = move |change: Option<Preferences>, background: bool| {
-        if busy.get_untracked() {
+        if busy.get_untracked() || (background && polling.get_untracked()) {
             return;
         }
+        let Ok(controller) = web_sys::AbortController::new() else {
+            error.set("This browser cannot connect. Update your browser and retry.");
+            return;
+        };
+        let signal = controller.signal();
+        let address = device
+            .get_untracked()
+            .map(|d| d.address)
+            .unwrap_or_default();
         let id = generation.get_untracked() + 1;
         generation.set(id);
         let saving = change.is_some();
+        polling.set(background);
         if !background {
             busy.set(true);
             error.set("");
         }
         leptos::task::spawn_local(async move {
-            let result = request(change).await;
+            let timeout =
+                set_timeout_with_handle(move || controller.abort(), Duration::from_secs(15)).ok();
+            let result = request(change, address.clone(), &signal).await;
+            if let Some(handle) = timeout {
+                handle.clear();
+            }
             if generation.get_untracked() != id {
                 return;
             }
+            polling.set(false);
             match result {
+                Ok(d) if dirty.get_untracked() && address != d.address => error.set(MOVED),
                 Ok(d) => {
                     seconds.set(d.bypass_seconds);
                     if !dirty.get_untracked() || saving {
@@ -99,7 +142,7 @@ fn Portal() -> impl IntoView {
     .ok();
     let poll = set_interval_with_handle(
         move || {
-            if !dirty.get_untracked() && error.get_untracked().is_empty() {
+            if !document().hidden() && !dirty.get_untracked() {
                 update(None, true);
             }
         },
@@ -125,7 +168,6 @@ fn Portal() -> impl IntoView {
             false,
         )
     };
-    let tracking = move || device.get().is_some_and(|d| d.tracking_available);
     view! {
       <div class="page" class:dark=move || dark.get()>
         <main>
@@ -159,7 +201,7 @@ fn Portal() -> impl IntoView {
                   <button class="switch" role="switch" aria-label="Ad blocking" aria-checked=move ||prefs().block_ads.to_string()
                     disabled=disabled on:click=move |_|update(Some(Preferences{block_ads:!prefs().block_ads,..prefs()}),false)></button>
                 </div>
-                <div class="row"><div><b>"Tracking"</b><p>{move ||if tracking(){"Block analytics and trackers."}else{"No tracking list configured."}}</p></div>
+                <div class="row"><div><b>"Tracking"</b><p>{move ||if tracking(){"Block analytics and trackers."}else if saved().block_tracking{"Tracking list removed. Saving any change will clear this selection."}else{"No tracking list configured."}}</p></div>
                   <button class="switch" role="switch" aria-label="Tracking" aria-checked=move ||prefs().block_tracking.to_string()
                     disabled=move || disabled()||!tracking() on:click=move |_|update(Some(Preferences{block_tracking:!prefs().block_tracking,..prefs()}),false)></button>
                 </div>
@@ -176,14 +218,20 @@ fn Portal() -> impl IntoView {
               </section>
             </div>
             <section><h2>"Domain rules"</h2><p>"One domain per line. Allow removes matching optional entries, never network rules."</p>
-              <label>"Allow"<textarea rows="4" placeholder="news.example.org" spellcheck="false" disabled=move ||busy.get()||device.get().is_none()
+              <label>"Allow"<textarea rows="4" placeholder="news.example.org" spellcheck="false" autocapitalize="none" autocorrect="off" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
                 prop:value=move ||allow.get() on:input=move |ev|{allow.set(event_target_value(&ev));dirty.set(true);}></textarea></label>
-              <label>"Block"<textarea rows="4" placeholder="ads.example.org" spellcheck="false" disabled=move ||busy.get()||device.get().is_none()
+              <label>"Block"<textarea rows="4" placeholder="ads.example.org" spellcheck="false" autocapitalize="none" autocorrect="off" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
                 prop:value=move ||block.get() on:input=move |ev|{block.set(event_target_value(&ev));dirty.set(true);}></textarea></label>
               <div class="actions">
-                <button disabled=move ||busy.get()||!dirty.get() on:click=move |_|update(Some(Preferences{allow:entries(allow.get()),block:entries(block.get()),..prefs()}),false)>"Save rules"</button>
-                <button class="quiet" disabled=move ||busy.get()||!dirty.get() on:click=move |_|{dirty.set(false);update(None,false);}>"Discard"</button>
+                <button disabled=move ||busy.get()||!dirty.get()||error.get()==MOVED on:click=move |_|update(Some(Preferences{allow:entries(allow.get()),block:entries(block.get()),..prefs()}),false)>"Save rules"</button>
+                <button class="quiet" disabled=move ||busy.get()||!dirty.get() on:click=move |_|{
+                    allow.set(prefs().allow.join("\n"));
+                    block.set(prefs().block.join("\n"));
+                    dirty.set(false);
+                    update(None,false);
+                }>"Discard"</button>
               </div>
+              <p class="feedback" role="alert">{move || if dirty.get(){error.get()}else{""}}</p>
             </section>
           </div>
           <footer>"Settings follow this IPv4 address. Cached DNS answers can take time to expire."</footer>

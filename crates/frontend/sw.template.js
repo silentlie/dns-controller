@@ -27,15 +27,22 @@ self.addEventListener("fetch", event => {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
   if (url.pathname === "/" && request.mode === "navigate") {
-    event.respondWith(fetch(request, {cache:"no-store"}).catch(async () => {
+    event.respondWith((async () => {
+      let response;
+      try {
+        response = await fetch(request, {cache:"no-store"});
+        if (![502, 503, 504].includes(response.status)) return response;
+      } catch {
+        // No network. Only a static recovery screen is safe to show.
+      }
       const cache = await caches.open(version);
-      return await cache.match("/pwa/offline.html") || Response.error();
-    }));
+      return await cache.match("/pwa/offline.html") || response || Response.error();
+    })());
     return;
   }
   if (url.search || !assets.has(url.pathname)) return;
   event.respondWith((async () => {
-    const cache = await caches.open(version);
-    return await cache.match(request) || fetch(request);
+    const cached = await caches.match(request, {cacheName:version}).catch(() => undefined);
+    return cached || fetch(request);
   })());
 });

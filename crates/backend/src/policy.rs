@@ -3,7 +3,8 @@ use serde_json::Value;
 use std::{collections::HashSet, net::Ipv4Addr, str::FromStr};
 
 // Only the exact mapping and group named for this address belong to us.
-pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -> Result<()> {
+// Return the size of each generated group to bound a batch before it is complete.
+pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -> Result<usize> {
     let key = ip.to_string();
     let name = format!("dns-controller-{ip}");
     let map = doc["networkGroupMap"]
@@ -78,6 +79,7 @@ pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -
                 .cloned()
                 .map(Value::String),
         );
+        let size = base.to_string().len();
         let groups = doc["groups"].as_array_mut().unwrap();
         if let Some(existing) = groups.iter_mut().find(|g| g["name"] == name) {
             *existing = base;
@@ -85,14 +87,15 @@ pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -
             groups.push(base);
         }
         doc["networkGroupMap"][key] = Value::String(name);
+        Ok(size)
     } else {
         doc["groups"]
             .as_array_mut()
             .unwrap()
             .retain(|g| g["name"] != name);
         doc["networkGroupMap"].as_object_mut().unwrap().remove(&key);
+        Ok(0)
     }
-    Ok(())
 }
 
 #[cfg(test)]

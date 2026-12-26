@@ -44,7 +44,20 @@ for invalid in '{"block_ads":true,"bypass_minutes":1440}' '{"block_ads":true,"bl
   [[ $(curl -s -o /dev/null -w '%{http_code}' "${write[@]}" -d "$invalid" "$url") == 400 ]]
 done
 curl -fsS "${write[@]}" -d '{"block_ads":true}' "$url" | jq -e '.status=="pending"'
-docker restart "$app"
+# Recover into an empty database, leaving the source intact.
+docker exec "$db" createdb -U postgres recovered
+docker exec "$db" pg_dump -U postgres -Fc postgres |
+  docker exec -i "$db" pg_restore -U postgres --exit-on-error -d recovered
+docker stop "$db"
+[[ $(curl -s --max-time 12 -o /dev/null -w '%{http_code}' "$origin/health/ready") == 503 ]]
+curl -fsS "$origin/health/live"
+docker start "$db"
+ready
+docker rm -f "$app"
+docker run -d --name "$app" --network "$net" -p 127.0.0.1:18080:8080 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e DATABASE_URL="postgres://postgres:$password@$db/recovered" \
+  -e PORTAL_ORIGIN="$origin" -e TRUSTED_PROXY="$gateway" dns-controller:test
 ready
 curl -fsS -H "$one" "$url" | jq -e '.preferences.block_ads==true'
 curl -fsS -H "$two" "$url" | jq -e '.preferences==null'

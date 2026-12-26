@@ -4,7 +4,7 @@ use std::{env, time::Duration};
 
 // The API nests JSON inside a string. Leave room for a second round of
 // escaping on readback and refuse writes we could not safely roll back.
-const MAX_CONFIG: usize = 6 * 1024 * 1024;
+pub const MAX_CONFIG: usize = 6 * 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 
 fn api_endpoint(origin: &str) -> Result<reqwest::Url> {
@@ -113,13 +113,13 @@ impl Client {
         Ok(config)
     }
 
-    async fn write(&self, value: &serde_json::Value) -> Result<()> {
+    async fn write(&self, value: &str) -> Result<()> {
         let response = self
             .http
             .post(self.endpoint.join("set")?)
             .bearer_auth(&self.token)
             .query(&[("name", "Advanced Blocking")])
-            .form(&[("config", value.to_string())])
+            .form(&[("config", value)])
             .send()
             .await?;
         let response: serde_json::Value = decode(response).await?;
@@ -131,18 +131,20 @@ impl Client {
         if before == after {
             return Ok(());
         }
+        let original = before.to_string();
+        let desired = after.to_string();
         ensure!(
-            before.to_string().len() <= MAX_CONFIG && after.to_string().len() <= MAX_CONFIG,
+            original.len() <= MAX_CONFIG && desired.len() <= MAX_CONFIG,
             "configuration exceeds safe write limit"
         );
         ensure!(self.read().await? == *before, "stale snapshot");
-        let sent = self.write(after).await;
+        let sent = self.write(&desired).await;
         let observed = self.read().await?;
         // Never restore over an unknown third-party edit.
         ensure!(observed == *after, "configuration diverged");
         if sent.is_err() {
             ensure!(self.read().await? == *after, "rollback conflict");
-            self.write(before).await?;
+            self.write(&original).await?;
             ensure!(
                 self.read().await? == *before,
                 "rollback verification failed"
@@ -208,7 +210,11 @@ mod tests {
             .route(
                 "/get",
                 get(move || async move {
-                    let config = reader.lock().unwrap().to_string();
+                    let mut current = reader.lock().unwrap();
+                    let config = current.to_string();
+                    if current["groups"][0]["name"] == "interleaved" {
+                        current["groups"][0]["name"] = serde_json::json!("admin");
+                    }
                     Json(serde_json::json!({"status":"ok","response":{"config":config}}))
                 }),
             )
@@ -233,6 +239,13 @@ mod tests {
         assert!(err.to_string().contains("rolled back"));
         assert_eq!(*data.lock().unwrap(), before);
         assert!(client.apply(&after, &before).await.is_err());
+        // An administrator changed the config after the first readback.
+        // A rollback would erase their edit.
+        let interleaved =
+            serde_json::json!({"groups":[{"name":"interleaved"}],"networkGroupMap":{}});
+        let err = client.apply(&before, &interleaved).await.unwrap_err();
+        assert!(err.to_string().contains("rollback conflict"));
+        assert_eq!(data.lock().unwrap()["groups"][0]["name"], "admin");
         task.abort();
     }
 

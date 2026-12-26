@@ -28,5 +28,25 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
 <link data-trunk rel="rust">
 <link data-trunk rel="css" href="style.css">
 </head>
-<body></body>
+<body>
+<noscript>Enable JavaScript to view or change DNS settings.</noscript>
+<div id="startup" role="status">Loading DNS settings…</div>
+<script>
+const startup = document.getElementById("startup");
+const mounted = new MutationObserver(() => {
+  if (document.querySelector(".page")) {
+    startup.remove();
+    mounted.disconnect();
+  }
+});
+mounted.observe(document.body, {childList:true});
+setTimeout(() => {
+  if (!startup.isConnected) return;
+  const retry = document.createElement("a");
+  retry.href = "/";
+  retry.textContent = "Try again";
+  startup.replaceChildren("Unable to load the portal. Check your connection. ", retry);
+}, 15000);
+</script>
+</body>
 </html>

@@ -60,10 +60,19 @@ async fn cycle(pool: &PgPool, client: &Client, ads: &[String], tracking: &[Strin
     let applied = async {
         let before = client.read().await?;
         let mut after = before.clone();
+        let mut managed_bytes = 0;
         for rule in &devices {
             let ip = rule.address.parse::<Ipv4Addr>()?;
             let optional = rule.optional(ads, tracking);
-            valid.push(policy::reconcile(&mut after, ip, !optional.is_empty(), &optional).is_ok());
+            let result = policy::reconcile(&mut after, ip, !optional.is_empty(), &optional);
+            valid.push(result.is_ok());
+            // One large inherited list can otherwise be copied for every IP
+            // before we reach the final full-document size check.
+            managed_bytes += result.unwrap_or_default();
+            ensure!(
+                managed_bytes <= crate::technitium::MAX_CONFIG,
+                "managed groups exceed write limit"
+            );
         }
         client.apply(&before, &after).await
     }
@@ -161,7 +170,7 @@ mod tests {
         }
         let label = "a".repeat(63);
         let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
-        assert_eq!(domains(&longest).unwrap(), [longest.clone()]);
+        assert_eq!(domains(&longest).unwrap(), [longest.as_str()]);
         assert!(domains(&format!("{longest}x")).is_err());
         assert!(domains(&format!("{label}x.example")).is_err());
         assert_eq!(
