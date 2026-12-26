@@ -1,9 +1,38 @@
 # DNS Controller
 
-An installable DNS portal is planned for Technitium Advanced Blocking.
-This foundation serves a Leptos single-page preview and a Rust API in one
-Linux amd64 image. **Saves are pending preferences only.** No DNS writes,
-offline support, DHCP lookups or user accounts are enabled.
+The Leptos portal and Rust API run in one Linux amd64 image. The
+controller can manage optional blocked domains in Technitium Advanced
+Blocking by client IPv4. Writes are disabled by default.
+
+## Enable reconciliation
+
+Start with a disposable instance. Back up the app configuration first.
+Use a dedicated HTTPS token with Apps View and Modify privileges and
+set TECHNITIUM_URL, TECHNITIUM_TOKEN and AD_DOMAINS together.
+AD_DOMAINS takes a comma-separated list of domain names supplied by the
+administrator, for example `ads.example.org,tracking.example.org`.
+There is no bundled ad feed. Omitting AD_DOMAINS leaves saves pending
+and makes no changes to Technitium, including previously installed rules.
+
+Use an enabled Advanced Blocking group for each covering IPv4 subnet
+and an empty localEndPointGroupMap. Reserve group names beginning
+with `dns-controller-` exclusively for this controller. The DNS server
+and portal must see the same client IPv4. The worker copies the most
+specific subnet group and adds optional domains to its blocked list.
+Administrator allow rules still apply. An explicit admin host mapping,
+a disabled base group or endpoint overrides cause a failed status.
+Turning the switch off removes the managed override and restores
+subnet inheritance. Turn it off and verify removal before decommissioning.
+
+The worker checks every ten seconds after each pass. A PostgreSQL
+transaction advisory lock serializes controller instances on one DB.
+Rows carry a revision so stale work cannot acknowledge a newer save.
+The portal polls every five seconds. Applied means configuration
+readback succeeded. DNS caches may retain earlier answers.
+A failed write that landed exactly as requested is rolled back after
+a second check. Unknown readbacks and unreadable states are left alone
+for the next pass. External writers can still race the API. Avoid
+editing managed groups and keep a backup for manual recovery.
 
 ## Local preview
 
@@ -79,3 +108,8 @@ A pre-write comparison detects stale snapshots but cannot make the API
 atomic. Serialize controller writes, re-read before applying changes,
 and check readback. A separate administrator can still race a write.
 This lab does not establish uninterrupted availability during reloads.
+
+With the test image built, run `WITH_CONTROLLER=1 bash tests/technitium.sh`
+to exercise the real controller against disposable PostgreSQL and a TLS
+proxy to Technitium. This mode also tests concurrent device saves, DNS
+answers, drift repair and restoring the administrator's configuration.

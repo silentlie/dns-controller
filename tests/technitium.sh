@@ -2,7 +2,7 @@
 # Disposable Linux Docker lab only. No host ports, persistent volumes or external API targets.
 set -euo pipefail
 tls=""
-net="dns-test-$"
+net="dns-test-$$"
 server="$net-server"
 upstream="$net-upstream"
 cleanup() {
