@@ -1,11 +1,21 @@
-name: Resolve workspace
-on: push
+name: Rust CI
+on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  resolve:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - run: cargo generate-lockfile && sed 's/^/LOCK:/' Cargo.lock
-      - run: curl -fsSL https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz | sha256sum
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: |
+          cargo +stable fmt --all
+          for f in crates/*/src/*.rs; do echo "FILE:$f"; sed 's/^/SRC:/' "$f"; done
+      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo +stable test --locked --workspace
