@@ -4,6 +4,30 @@ The Leptos portal and Rust API run in one Linux amd64 image. The
 controller can manage optional blocked domains in Technitium Advanced
 Blocking by client IPv4. Writes are disabled by default.
 
+## Install on a phone or desktop
+
+Serve the release image at the root of a dedicated HTTPS origin. Each
+device must trust the certificate and its issuer. Set PORTAL_ORIGIN to
+that same origin. Route /sw.js, /pwa/ and the generated assets to the
+application. Avoid caching /sw.js, /, or /api/ at the proxy. Loopback
+HTTP works for local testing. A plain HTTP LAN address does not provide
+the secure context required for the service worker.
+
+1. Open the portal while connected to your home network.
+2. In Safari on iPhone or iPad, use Share and Add to Home Screen.
+   Choose Open as Web App when offered. In Chrome on Android, use
+   Install app or Add to Home screen. On desktop Chrome or Edge, use
+   the install option in the address bar or browser menu when available.
+3. Launch the icon and confirm the device address before editing rules.
+
+After a successful first visit the service worker caches only bundled
+static assets and an offline page. A failed navigation displays a
+reconnect screen. Tap Try again once the network is available. API calls
+and writes go directly to the server. Nothing is queued for later replay.
+The theme stays in local browser storage. Updates download on visits
+or when the window returns to the foreground. Close all portal windows
+after saving edits, then reopen to activate a waiting release.
+
 ## Self-service portal
 
 The portal saves category changes immediately. Edit allow and block
@@ -101,7 +125,10 @@ startup. Use a dedicated database and keep secrets out of source control.
 ## Development
 
 Use stable Rust, the wasm32-unknown-unknown target and Trunk 0.21.14.
-Build assets with `(cd crates/frontend && trunk build --release --locked)`.
+Build assets on Linux with
+`(cd crates/frontend && trunk build --release --locked && sh build-worker.sh dist)`.
+The last step fingerprints the final static bundle and creates the
+root-scoped service worker. The Docker build includes this step.
 From the root set `STATIC_DIR=crates/frontend/dist`, `DATABASE_URL` and
 `PORTAL_ORIGIN`, then run `cargo run --locked -p dns-controller-backend`.
 Run `cargo test --locked --workspace` for Rust tests. On a Linux Docker host
