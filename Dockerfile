@@ -9,7 +9,7 @@ RUN rustup target add wasm32-unknown-unknown && \
     echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  /tmp/trunk.tar.gz" | sha256sum -c - && \
     tar xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk
 WORKDIR /src/crates/frontend
-RUN trunk build --release --locked --dist /dist
+RUN trunk build --release --locked --dist /dist && sh build-worker.sh /dist
 
 FROM source AS server
 RUN cargo build --release --locked -p dns-controller-backend
