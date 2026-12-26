@@ -1,0 +1,11 @@
+[package]
+name = "dns-controller-frontend"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dns-controller-shared.workspace = true
+serde.workspace = true
+leptos = { version = "0.8", features = ["csr"] }
+gloo-net = "0.6"
