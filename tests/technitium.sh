@@ -67,7 +67,52 @@ probe() {
   result=$(sudo nsenter -t "$pid" -n dig @"$dns" "$2.policy.example.net." A +time=2 +tries=1 +noall +comments +answer +authority)
   echo "$1 $2 expected $3: $result"
   grep -q "status: $3," <<<"$result"
-  if [[ $3 == NOERROR ]]; then grep -q '192\.0\.2\.10$' <<<"$result"; fi
+  if [[ $3 == NOERROR ]]; then
+    grep -q '192\.0\.2\.10
+}
+check() {
+  local group=default
+  if [[ $1 == NXDOMAIN ]]; then group=device-a; fi
+  probe a optional "$1" "$group"
+  probe b optional NOERROR
+  probe a enforced NXDOMAIN "$group"
+  probe b enforced NXDOMAIN default
+}
+check NOERROR
+with_override() {
+  jq -c --arg ip "$a" '
+  .networkGroupMap[$ip]="device-a" |
+  .groups += [ .groups[0] | .name="device-a" | .blocked+=["optional.policy.example.net"] ]'
+}
+desired=$(with_override <<<"$baseline")
+# Simulate an administrator committing a change after our read.
+admin=$(jq -c '.blockingAnswerTtl=41' <<<"$baseline")
+put "$admin"
+apply_if_current() {
+  local current
+  current=$(get) || return 1
+  jq -e --argjson expected "$1" '.==$expected' <<<"$current" >/dev/null || return 2
+  put "$2"
+}
+status=0
+apply_if_current "$baseline" "$desired" || status=$?
+[[ $status == 2 ]]
+jq -e --argjson want "$admin" '.==$want' <<<"$(get)" >/dev/null
+desired=$(with_override <<<"$admin")
+apply_if_current "$admin" "$desired"
+check NXDOMAIN
+# Require an explicit API error, not just a failed transport or JSON parser.
+rejection=$(curl "${curl_opts[@]}" -H "Authorization: Bearer $token" "$base/apps/config/set" \
+  --data-urlencode "name=$name" --data-urlencode 'config={invalid')
+jq -e '.status=="error" and (.errorMessage | length>0)' <<<"$rejection" >/dev/null
+put "$admin"
+check NOERROR
+put "$baseline"
+echo "Verified $a override, $b subnet default, enforced filtering and restore"
+ <<<"$result"
+  else
+    grep -Fq "source=advanced-blocking-app; group=$4; domain=$2.policy.example.net)" <<<"$result"
+  fi
 }
 check() {
   probe a optional "$1"
