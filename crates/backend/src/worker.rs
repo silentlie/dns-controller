@@ -26,16 +26,28 @@ pub fn domains(value: &str) -> Result<Vec<String>> {
     Ok(result)
 }
 
-pub async fn run(pool: PgPool, client: Client, ads: Vec<String>, tracking: Vec<String>) {
+pub async fn run(
+    pool: PgPool,
+    client: Client,
+    pilot: Option<Ipv4Addr>,
+    ads: Vec<String>,
+    tracking: Vec<String>,
+) {
     loop {
-        if cycle(&pool, &client, &ads, &tracking).await.is_err() {
+        if cycle(&pool, &client, pilot, &ads, &tracking).await.is_err() {
             eprintln!("DNS reconciliation unavailable, retrying");
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
-async fn cycle(pool: &PgPool, client: &Client, ads: &[String], tracking: &[String]) -> Result<()> {
+async fn cycle(
+    pool: &PgPool,
+    client: &Client,
+    pilot: Option<Ipv4Addr>,
+    ads: &[String],
+    tracking: &[String],
+) -> Result<()> {
     let mut tx = pool.begin().await?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(425037601)")
         .fetch_one(&mut *tx)
@@ -49,8 +61,9 @@ async fn cycle(pool: &PgPool, client: &Client, ads: &[String], tracking: &[Strin
     let devices = sqlx::query_as::<_, Rule>(
         "SELECT host(ipv4) AS address, block_ads, block_tracking, allow_domains, block_domains,
                 coalesce(bypass_until > now(), false) AS paused, revision
-         FROM devices ORDER BY ipv4",
+         FROM devices WHERE ($1::text IS NULL OR ipv4=$1::text::inet) ORDER BY ipv4",
     )
+    .bind(pilot.map(|ip| ip.to_string()))
     .fetch_all(&mut *tx)
     .await?;
     if devices.is_empty() {

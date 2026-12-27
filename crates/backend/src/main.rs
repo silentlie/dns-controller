@@ -21,6 +21,7 @@ struct App {
     pool: PgPool,
     tracking: bool,
     enforcement: bool,
+    pilot: Option<Ipv4Addr>,
     proxy: Option<Ipv4Addr>,
     origin: HeaderValue,
     dns: Option<technitium::Client>,
@@ -81,13 +82,14 @@ async fn lookup(app: &App, address: String) -> Result<Json<Device>, Error> {
     .fetch_optional(&app.pool)
     .await
     .map_err(|_| UNAVAILABLE)?;
+    let in_scope = app.pilot.is_none_or(|ip| ip.to_string() == address);
     let mut device = Device {
         address,
         preferences: None,
         status: None,
         bypass_seconds: 0,
         tracking_available: app.tracking,
-        enforcement: app.enforcement,
+        enforcement: app.enforcement && in_scope,
     };
     if let Some((block_ads, block_tracking, allow, block, seconds, state)) = row {
         device.preferences = Some(Preferences {
@@ -183,6 +185,15 @@ async fn ready(State(app): State<App>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+fn parse_pilot(raw: &str) -> anyhow::Result<Ipv4Addr> {
+    let ip: Ipv4Addr = raw.parse()?;
+    anyhow::ensure!(
+        ip.is_private(),
+        "PILOT_IPV4 requires one private IPv4 address"
+    );
+    Ok(ip)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let pool = PgPoolOptions::new()
@@ -204,7 +215,11 @@ async fn main() -> anyhow::Result<()> {
         .map(|v| worker::domains(&v))
         .transpose()?
         .unwrap_or_default();
+    let pilot = env::var_os("PILOT_IPV4")
+        .map(|raw| parse_pilot(&raw.to_string_lossy()))
+        .transpose()?;
     let app = App {
+        pilot,
         tracking: !tracking.is_empty(),
         enforcement: env::var("AD_DOMAINS").is_ok(),
         pool,
@@ -223,6 +238,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(worker::run(
             app.pool.clone(),
             client,
+            pilot,
             worker::domains(&domains)?,
             tracking,
         ));
@@ -271,6 +287,25 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_never_silently_widens_invalid_input() {
+        assert_eq!(
+            parse_pilot("192.168.1.110").unwrap(),
+            Ipv4Addr::new(192, 168, 1, 110)
+        );
+        for invalid in [
+            "",
+            "*",
+            "10.0.0.0/8",
+            "127.0.0.1",
+            "1.1.1.1",
+            "::1",
+            "10.0.0.1,10.0.0.2",
+        ] {
+            assert!(parse_pilot(invalid).is_err());
+        }
+    }
 
     #[test]
     fn origin_must_be_canonical() {

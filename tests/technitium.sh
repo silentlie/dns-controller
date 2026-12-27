@@ -146,7 +146,7 @@ EOF
   gateway=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$net")
   docker run -d --network "$net" --name "$net-controller" \
     -e DATABASE_URL="postgres://postgres:$password@$net-db/postgres" \
-    -e TRUSTED_PROXY="$gateway" -e PORTAL_ORIGIN=https://portal.lab \
+    -e PILOT_IPV4="$a" -e TRUSTED_PROXY="$gateway" -e PORTAL_ORIGIN=https://portal.lab \
     -e TECHNITIUM_URL=https://api.lab -e TECHNITIUM_TOKEN="$token" \
     -e SSL_CERT_FILE=/lab.pem -v "$tls/ca.pem:/lab.pem:ro" \
     -e TRACKING_DOMAINS=analytics.policy.example.net -e AD_DOMAINS=optional.policy.example.net dns-controller:test
@@ -163,10 +163,11 @@ EOF
     return 1
   }
   save "$a" true & first=$!
-  save "$b" false
+  save "$b" true
   wait "$first"
   applied "$a"
-  applied "$b"
+  device "$a" | jq -e '.enforcement'
+  device "$b" | jq -e '(.enforcement|not) and .preferences.block_ads and .status=="pending"'
   probe a optional NXDOMAIN "dns-controller-$a"
   probe a enforced NXDOMAIN "dns-controller-$a"
   probe b optional NOERROR
@@ -206,5 +207,6 @@ EOF
   applied "$a"
   check NOERROR
   jq -e --argjson expected "$admin" '.==$expected' <<<"$(get)" >/dev/null
+  device "$b" | jq -e '.status=="pending"'
   echo "Verified Rust controller apply, isolation, drift repair and opt-out"
 fi

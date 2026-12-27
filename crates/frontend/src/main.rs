@@ -185,6 +185,7 @@ fn Portal() -> impl IntoView {
               if busy.get(){return "Syncing settings…";}
               if dirty.get(){return "Unsaved domain changes";}
               match device.get(){
+                Some(d) if d.status.is_none() && !d.enforcement=>"No preference saved yet. Preview only. Changes will not affect DNS.",
                 Some(d) if d.status.is_none()=>"No preference saved yet.",
                 Some(d) if !d.enforcement=>"Preview mode. Preferences saved without DNS changes.",
                 Some(d) if d.status==Some(ApplyStatus::Applied)=>"DNS configuration verified",

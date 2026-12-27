@@ -215,3 +215,19 @@ into an empty database and verify with a view-only token before allowing
 writes. Check for stale managed entries absent from the restored rows.
 The worker acts only on existing rows. Deleting rows cannot clean up
 orphaned overrides. Never test restoration against the production resolver.
+
+## Pilot on a single IPv4 address
+
+Set PILOT_IPV4 to one private IPv4 before enabling AD_DOMAINS. The
+worker selects only this address, even when other devices have pending
+preferences. Other devices stay in preview. Invalid or blank values stop
+startup. Omitting PILOT_IPV4 retains the original all-device behavior.
+Run only one scope against a database. Stop older workers before cutover.
+The token still requires Apps View and Modify. Treat it as privileged.
+
+Confirm the device address at both the portal and resolver. Anyone who
+inherits the address inherits its settings. Before moving or ending the
+pilot, clear both categories and custom blocks on the original device,
+wait for applied status and verify the host mapping and group disappeared.
+Disabling the worker or changing the pilot address alone leaves old DNS
+overrides in place. Review pending rows before widening scope.
