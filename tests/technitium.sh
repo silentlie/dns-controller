@@ -232,8 +232,10 @@ EOF
   change 0
   applied "$b"
   feed_probe() {
+    local address=$a
+    if [[ $1 == b ]]; then address=$b; fi
     for i in {1..30}; do
-      if probe "$1" "$2" NXDOMAIN "dns-controller-$1; blockListUrl=$feeds/$3.txt"; then return; fi
+      if probe "$1" "$2" NXDOMAIN "dns-controller-$address; blockListUrl=$feeds/$3.txt"; then return; fi
       sleep 1
     done
     return 1
