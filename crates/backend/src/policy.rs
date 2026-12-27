@@ -2,9 +2,31 @@ use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{collections::HashSet, net::Ipv4Addr, str::FromStr};
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Filters {
+    pub blocked: Vec<String>,
+    pub feeds: Vec<String>,
+    pub allowed: Vec<String>,
+}
+
+fn append(group: &mut Value, key: &str, values: &[String]) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let entries = group[key]
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing {key}"))?;
+    for value in values {
+        if !entries.iter().any(|entry| entry == value) {
+            entries.push(Value::String(value.clone()));
+        }
+    }
+    Ok(())
+}
+
 // Only the exact mapping and group named for this address belong to us.
 // Return the size of each generated group to bound a batch before it is complete.
-pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -> Result<usize> {
+pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, filters: &Filters) -> Result<usize> {
     let key = ip.to_string();
     let name = format!("dns-controller-{ip}");
     let map = doc["networkGroupMap"]
@@ -62,9 +84,27 @@ pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -
         .find(|g| g["name"] == inherited)
         .ok_or_else(|| anyhow::anyhow!("missing inherited group"))?;
     ensure!(base["enableBlocking"] == true, "group disabled");
-    if enabled {
+    if !filters.blocked.is_empty() || !filters.feeds.is_empty() {
         let mut base = base.clone();
         base["name"] = Value::String(name.clone());
+        // Technitium exceptions cover every source in a group. Never
+        // let a device exception weaken inherited administrator rules.
+        if !filters.allowed.is_empty() {
+            for key in [
+                "blocked",
+                "blockedRegex",
+                "blockListUrls",
+                "regexBlockListUrls",
+                "adblockListUrls",
+            ] {
+                ensure!(
+                    base[key].as_array().is_some_and(Vec::is_empty),
+                    "exception conflicts with inherited rules"
+                );
+            }
+            append(&mut base, "allowed", &filters.allowed)?;
+        }
+        append(&mut base, "blockListUrls", &filters.feeds)?;
         let blocked = base["blocked"]
             .as_array_mut()
             .ok_or_else(|| anyhow::anyhow!("missing blocked list"))?;
@@ -74,7 +114,9 @@ pub fn reconcile(doc: &mut Value, ip: Ipv4Addr, enabled: bool, ads: &[String]) -
             .map(str::to_ascii_lowercase)
             .collect();
         blocked.extend(
-            ads.iter()
+            filters
+                .blocked
+                .iter()
                 .filter(|domain| seen.insert(domain.to_ascii_lowercase()))
                 .cloned()
                 .map(Value::String),
@@ -127,10 +169,52 @@ mod tests {
             let mut doc = original.clone();
             *doc.pointer_mut(path).unwrap() = value;
             let snapshot = doc.clone();
-            for enabled in [true, false] {
-                assert!(reconcile(&mut doc, ip, enabled, &[]).is_err());
+            for filters in [
+                Filters::default(),
+                Filters {
+                    blocked: vec!["example.org".into()],
+                    ..Default::default()
+                },
+            ] {
+                assert!(reconcile(&mut doc, ip, &filters).is_err());
                 assert_eq!(doc, snapshot);
             }
+        }
+    }
+
+    #[test]
+    fn feed_exceptions_are_private_and_never_override_admin_rules() {
+        let original = json!({"enableBlocking":true,"networkGroupMap":{"10.0.0.0/8":"lan"},
+            "localEndPointGroupMap":{}, "groups":[{"name":"lan","enableBlocking":true,"blocked":[],
+            "allowed":["admin.test"],"blockedRegex":[],"blockListUrls":[],"regexBlockListUrls":[],"adblockListUrls":[]} ]});
+        let ip = "10.0.0.9".parse().unwrap();
+        let filters = Filters {
+            feeds: vec!["http://feeds/pro.txt".into()],
+            allowed: vec!["allowed.test".into()],
+            ..Default::default()
+        };
+        let mut doc = original.clone();
+        reconcile(&mut doc, ip, &filters).unwrap();
+        assert_eq!(
+            doc["groups"][1]["allowed"],
+            json!(["admin.test", "allowed.test"])
+        );
+        assert_eq!(doc["groups"][1]["blockListUrls"], json!(filters.feeds));
+        assert_eq!(doc["groups"][0], original["groups"][0]);
+        reconcile(&mut doc, ip, &Filters::default()).unwrap();
+        assert_eq!(doc, original);
+        for field in [
+            "blocked",
+            "blockedRegex",
+            "blockListUrls",
+            "regexBlockListUrls",
+            "adblockListUrls",
+        ] {
+            let mut doc = original.clone();
+            doc["groups"][0][field] = json!(["mandatory.test"]);
+            let snapshot = doc.clone();
+            assert!(reconcile(&mut doc, ip, &filters).is_err());
+            assert_eq!(doc, snapshot);
         }
     }
 
@@ -140,21 +224,24 @@ mod tests {
             "localEndPointGroupMap":{}, "groups":[{"name":"lan","enableBlocking":true,"blocked":["mandatory.test"],"extra":7}]});
         let mut doc = original.clone();
         let ip = "10.0.0.9".parse().unwrap();
-        let ads = ["ads.test".to_owned()];
-        reconcile(&mut doc, ip, true, &ads).unwrap();
+        let ads = Filters {
+            blocked: vec!["ads.test".to_owned()],
+            ..Default::default()
+        };
+        reconcile(&mut doc, ip, &ads).unwrap();
         let once = doc.clone();
-        reconcile(&mut doc, ip, true, &ads).unwrap();
+        reconcile(&mut doc, ip, &ads).unwrap();
         assert_eq!(once, doc);
         assert_eq!(
             doc["groups"][1]["blocked"],
             json!(["mandatory.test", "ads.test"])
         );
         assert_eq!(doc["groups"][1]["extra"], 7);
-        reconcile(&mut doc, ip, false, &ads).unwrap();
+        reconcile(&mut doc, ip, &Filters::default()).unwrap();
         assert_eq!(original, doc);
         doc["networkGroupMap"]["10.0.0.9/32"] = json!("admin");
         let protected = doc.clone();
-        assert!(reconcile(&mut doc, ip, true, &ads).is_err());
+        assert!(reconcile(&mut doc, ip, &ads).is_err());
         assert_eq!(protected, doc);
     }
 }

@@ -64,7 +64,7 @@ curl -fsS -H "$two" "$url" | jq -e '.preferences==null'
 docker rm -f "$app"
 docker run -d --name "$app" --network "$net" -p 127.0.0.1:18080:8080 \
   -e DATABASE_URL="postgres://postgres:$password@$db/postgres" \
-  -e PORTAL_ORIGIN="$origin" dns-controller:test
+  -e PORTAL_ORIGIN="$origin" -e HAGEZI_BASE_URL=http://dns-feeds:8080 dns-controller:test
 ready
 # Interact with the compiled SPA using the W3C WebDriver API.
 chromedriver --port=9515 >/tmp/dns-browser.log 2>&1 &
@@ -88,7 +88,7 @@ post url "{\"url\":\"$origin\"}"
 wait_text 'No preference saved yet.'
 click 'header button'
 wait_text 'Light mode'
-click '[aria-label="Ad blocking"]'
+click '[aria-label="Ads & Trackers"]'
 wait_text 'Preview mode.'
 post "element/$(element 'label:last-of-type textarea')/value" '{"text":"news.example.org"}'
 wait_text 'Unsaved domain changes'

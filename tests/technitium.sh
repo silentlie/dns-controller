@@ -7,7 +7,7 @@ server="$net-server"
 upstream="$net-upstream"
 cleanup() {
   docker logs "$net-controller" 2>/dev/null || true
-  docker rm -fv "$net-controller" "$net-db" "$net-tls" >/dev/null 2>&1 || true
+  docker rm -fv "$net-controller" "$net-db" "$net-tls" "$net-feeds" >/dev/null 2>&1 || true
   if [[ -n ${tls:-} ]]; then rm -f "$tls"/{ca.key,ca.srl,ca.pem,server.crt,server.csr,server.key,site.conf,ext}; rmdir "$tls"; fi
   docker rm -fv "$upstream" "$server" "$net-a" "$net-b" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null || true
@@ -209,4 +209,43 @@ EOF
   jq -e --argjson expected "$admin" '.==$expected' <<<"$(get)" >/dev/null
   device "$b" | jq -e '.status=="pending"'
   echo "Verified Rust controller apply, isolation, drift repair and opt-out"
+  docker rm -f "$net-controller"
+  put "$(jq -c '.groups[].blocked=[]' <<<"$baseline")"
+  docker run -d --name "$net-feeds" --network "$net" nginx:alpine
+  feeds="http://$(ip "$net-feeds")"
+  docker exec "$net-feeds" sh -ec '
+    cd /usr/share/nginx/html
+    echo optional.policy.example.net >pro.txt
+    echo analytics.policy.example.net >tif.txt
+    echo custom.policy.example.net >nsfw.txt
+    echo enforced.policy.example.net >gambling.txt
+    test -s gambling.txt'
+  docker run -d --network "$net" --name "$net-controller" \
+    -e DATABASE_URL="postgres://postgres:$password@$net-db/postgres" \
+    -e TRUSTED_PROXY="$gateway" -e PORTAL_ORIGIN=https://portal.lab \
+    -e TECHNITIUM_URL=https://api.lab -e TECHNITIUM_TOKEN="$token" \
+    -e SSL_CERT_FILE=/lab.pem -v "$tls/ca.pem:/lab.pem:ro" \
+    -e HAGEZI_BASE_URL="$feeds" dns-controller:test
+  portal="http://$(ip "$net-controller"):8080"
+  curl "${curl_opts[@]}" --retry-all-errors --retry 15 --retry-delay 1 "$portal/health/ready"
+  rules='{"block_ads":true,"block_malware":true,"block_adult":true,"block_gambling":true,"allow":["optional.policy.example.net"]}'
+  change 0
+  applied "$b"
+  feed_probe() {
+    for i in {1..30}; do
+      if probe "$1" "$2" NXDOMAIN "dns-controller-$1; blockListUrl=$feeds/$3.txt"; then return; fi
+      sleep 1
+    done
+    return 1
+  }
+  feed_probe b optional pro
+  feed_probe a analytics tif
+  feed_probe a custom nsfw
+  feed_probe a enforced gambling
+  probe a optional NOERROR
+  probe b custom NOERROR
+  change 15
+  probe a analytics NOERROR
+  feed_probe b optional pro
+  echo "Verified four local feeds, device exception and pause"
 fi

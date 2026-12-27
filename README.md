@@ -231,3 +231,21 @@ pilot, clear both categories and custom blocks on the original device,
 wait for applied status and verify the host mapping and group disappeared.
 Disabling the worker or changing the pilot address alone leaves old DNS
 overrides in place. Review pending rows before widening scope.
+
+## HaGeZi categories (v1.2)
+
+Set HAGEZI_BASE_URL to a trusted HTTP(S) origin reachable by the resolver
+(no trailing slash). Technitium reads /pro.txt, /tif.txt, /nsfw.txt and
+/gambling.txt as domain lists. Keep this mirror private. Use the LAN
+overlay in silentlie/nix-homelab-stack for validated updates and monitoring.
+The four switches use block_ads (Ads & Trackers), block_malware,
+block_adult and block_gambling. Pro includes some threat coverage.
+Either legacy opt-in selects Pro. Review existing preferences before
+activating. Without the origin the legacy static mode remains available.
+
+List loading is asynchronous. Applied means the resolver accepted the
+configuration. Verify actual DNS answers and monitor feed health as well.
+Use an empty LAN base for personal exceptions. The worker refuses feed
+exceptions that could override inherited restrictions. Back up Postgres
+and the resolver configuration together before migration 0004. Restore
+both before reverting to an older binary.

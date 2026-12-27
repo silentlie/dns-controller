@@ -22,6 +22,12 @@ pub struct Preferences {
     #[serde(default)]
     pub block_tracking: bool,
     #[serde(default)]
+    pub block_malware: bool,
+    #[serde(default)]
+    pub block_adult: bool,
+    #[serde(default)]
+    pub block_gambling: bool,
+    #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
     pub block: Vec<String>,
@@ -33,6 +39,8 @@ pub struct Device {
     pub address: String,
     pub bypass_seconds: i64,
     pub tracking_available: bool,
+    #[serde(default)]
+    pub hagezi_available: bool,
     pub enforcement: bool,
     pub preferences: Option<Preferences>,
     pub status: Option<ApplyStatus>,

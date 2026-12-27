@@ -6,7 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 origin, container = sys.argv[1:]
 
@@ -49,12 +49,45 @@ def check_cache(page):
     assert not any(p.startswith(("/api/", "/health/")) for p in paths)
 
 
+CATEGORIES = {
+    "Ads & Trackers": "block_ads",
+    "Malware & Phishing": "block_malware",
+    "Adult Content": "block_adult",
+    "Gambling": "block_gambling",
+}
+
+
+def check_categories(page):
+    switches = {key: page.get_by_role("switch", name=name, exact=True)
+                for name, key in CATEGORIES.items()}
+    expect(page.get_by_role("switch")).to_have_count(4)
+    # WebDriver previously enabled Pro and saved a custom domain.
+    selected = {key: key == "block_ads" for key in switches}
+    original = page.get_by_label("Block", exact=True).input_value()
+    assert original == "news.example.org"
+    for _ in range(2):
+        for key, switch in switches.items():
+            expect(switch).to_have_attribute("aria-checked", str(selected[key]).lower())
+            with page.expect_response(lambda r: r.request.method == "PUT") as response:
+                switch.click()
+            assert response.value.ok
+            selected[key] = not selected[key]
+            prefs = response.value.json()["preferences"]
+            assert {k: prefs[k] for k in switches} == selected
+            assert prefs["block"] == [original]
+            expect(switch).to_have_attribute("aria-checked", str(selected[key]).lower())
+        page.reload()
+        for key, switch in switches.items():
+            expect(switch).to_have_attribute("aria-checked", str(selected[key]).lower())
+
+
 def check_draft(page):
     allow = page.get_by_label("Allow", exact=True)
     save = page.get_by_role("button", name="Save rules")
     original = allow.input_value()
     allow.fill("https://bad.example")
-    assert page.get_by_role("switch", name="Ad blocking").is_disabled()
+    for name in CATEGORIES:
+        expect(page.get_by_role("switch", name=name)).to_be_disabled()
     with page.expect_response(lambda r: r.request.method == "PUT") as response:
         save.click()
     assert response.value.status == 400
@@ -67,7 +100,8 @@ def check_draft(page):
     page.get_by_role("button", name="Discard").click()
     page.get_by_text("Preview mode.", exact=False).wait_for()
     assert allow.input_value() == original
-    assert page.get_by_role("switch", name="Ad blocking").is_enabled()
+    for name in CATEGORIES:
+        expect(page.get_by_role("switch", name=name)).to_be_enabled()
     assert page.locator("#startup").count() == 0
 
 
@@ -98,6 +132,7 @@ with sync_playwright() as pw:
         browser = engine.launch(**options)
         context = browser.new_context(**(pw.devices[profile] if profile else {}))
         page = open_portal(context)
+        check_categories(page)
         check_draft(page)
         manifest = context.request.get(origin + "/pwa/manifest.webmanifest").json()
         assert manifest["display"] == "standalone" and manifest["start_url"] == "/"

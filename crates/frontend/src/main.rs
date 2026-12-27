@@ -78,10 +78,16 @@ fn Portal() -> impl IntoView {
     let generation = RwSignal::new(0u64);
     let polling = RwSignal::new(false);
     let saved = move || device.get().and_then(|d| d.preferences).unwrap_or_default();
+    let hagezi = move || device.with(|d| d.as_ref().is_some_and(|d| d.hagezi_available));
     let tracking = move || device.with(|d| d.as_ref().is_some_and(|d| d.tracking_available));
     let prefs = move || {
         let mut prefs = saved();
-        prefs.block_tracking &= tracking();
+        prefs.block_tracking &= tracking() && !hagezi();
+        if !hagezi() {
+            prefs.block_malware = false;
+            prefs.block_adult = false;
+            prefs.block_gambling = false;
+        }
         prefs
     };
     let update = move |change: Option<Preferences>, background: bool| {
@@ -198,6 +204,31 @@ fn Portal() -> impl IntoView {
           <div class="grid">
             <div>
               <section><h2>"Categories"</h2>
+                <Show when=hagezi>
+                  <div class="row"><div><b>"Ads & Trackers"</b><p>"HaGeZi Pro blocks ads, analytics and tracking domains."</p></div>
+                    <button class="switch" role="switch" aria-label="Ads & Trackers" aria-checked=move ||prefs().block_ads.to_string()
+                      disabled=disabled on:click=move |_|update(Some(Preferences{block_ads:!prefs().block_ads,..prefs()}),false)></button>
+                  </div>
+                  <div class="row"><div><b>"Malware & Phishing"</b><p>"Block known threats with HaGeZi’s threat intelligence feeds."</p></div>
+                    <button class="switch" role="switch" aria-label="Malware & Phishing" aria-checked=move ||prefs().block_malware.to_string()
+                      disabled=disabled on:click=move |_|update(Some(Preferences{block_malware:!prefs().block_malware,..prefs()}),false)></button>
+                  </div>
+                  <div class="row"><div><b>"Adult Content"</b><p>"Block adult sites on HaGeZi’s NSFW list."</p></div>
+                    <button class="switch" role="switch" aria-label="Adult Content" aria-checked=move ||prefs().block_adult.to_string()
+                      disabled=disabled on:click=move |_|update(Some(Preferences{block_adult:!prefs().block_adult,..prefs()}),false)></button>
+                  </div>
+                  <div class="row"><div><b>"Gambling"</b><p>"Block betting sites and online casinos on HaGeZi’s list."</p></div>
+                    <button class="switch" role="switch" aria-label="Gambling" aria-checked=move ||prefs().block_gambling.to_string()
+                      disabled=disabled on:click=move |_|update(Some(Preferences{block_gambling:!prefs().block_gambling,..prefs()}),false)></button>
+                  </div>
+                </Show>
+                <Show when=move || device.with(Option::is_some) && !hagezi()>
+                  {move || {
+                    let p = saved();
+                    (p.block_malware || p.block_adult || p.block_gambling).then(|| view! {
+                      <p>"HaGeZi lists are unavailable. Saving changes will clear your malware, adult content and gambling selections."</p>
+                    })
+                  }}
                 <div class="row"><div><b>"Advertising"</b><p>"Block configured ad domains."</p></div>
                   <button class="switch" role="switch" aria-label="Ad blocking" aria-checked=move ||prefs().block_ads.to_string()
                     disabled=disabled on:click=move |_|update(Some(Preferences{block_ads:!prefs().block_ads,..prefs()}),false)></button>
@@ -206,6 +237,7 @@ fn Portal() -> impl IntoView {
                   <button class="switch" role="switch" aria-label="Tracking" aria-checked=move ||prefs().block_tracking.to_string()
                     disabled=move || disabled()||!tracking() on:click=move |_|update(Some(Preferences{block_tracking:!prefs().block_tracking,..prefs()}),false)></button>
                 </div>
+                </Show>
               </section>
               <section><h2>"Temporary pause"</h2>
                 <p>"Only your optional filters pause. Network protections stay on."</p>

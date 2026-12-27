@@ -20,6 +20,7 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 struct App {
     pool: PgPool,
     tracking: bool,
+    hagezi: bool,
     enforcement: bool,
     pilot: Option<Ipv4Addr>,
     proxy: Option<Ipv4Addr>,
@@ -71,9 +72,19 @@ async fn read(
 }
 
 async fn lookup(app: &App, address: String) -> Result<Json<Device>, Error> {
-    type Row = (bool, bool, Vec<String>, Vec<String>, i64, String);
+    type Row = (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Vec<String>,
+        Vec<String>,
+        i64,
+        String,
+    );
     let row = sqlx::query_as::<_, Row>(
-        "SELECT block_ads,block_tracking,allow_domains,block_domains,
+        "SELECT block_ads,block_tracking,block_malware,block_adult,block_gambling,allow_domains,block_domains,
         greatest(0,ceil(extract(epoch from bypass_until-now())))::bigint,
         CASE WHEN bypass_until<=now() THEN 'pending' ELSE apply_status END
         FROM devices WHERE ipv4=$1::text::inet",
@@ -89,12 +100,27 @@ async fn lookup(app: &App, address: String) -> Result<Json<Device>, Error> {
         status: None,
         bypass_seconds: 0,
         tracking_available: app.tracking,
+        hagezi_available: app.hagezi,
         enforcement: app.enforcement && in_scope,
     };
-    if let Some((block_ads, block_tracking, allow, block, seconds, state)) = row {
+    if let Some((
+        block_ads,
+        block_tracking,
+        block_malware,
+        block_adult,
+        block_gambling,
+        allow,
+        block,
+        seconds,
+        state,
+    )) = row
+    {
         device.preferences = Some(Preferences {
-            block_ads,
-            block_tracking,
+            block_ads: block_ads || (app.hagezi && block_tracking),
+            block_tracking: block_tracking && !app.hagezi,
+            block_malware,
+            block_adult,
+            block_gambling,
             allow,
             block,
             bypass_minutes: None,
@@ -154,6 +180,7 @@ async fn save(
     }
     if !matches!(prefs.bypass_minutes, None | Some(0 | 15 | 60))
         || (prefs.block_tracking && !app.tracking)
+        || (!app.hagezi && (prefs.block_malware || prefs.block_adult || prefs.block_gambling))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -162,13 +189,15 @@ async fn save(
     if allow.iter().any(|d| block.contains(d)) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    sqlx::query("INSERT INTO devices (ipv4,block_ads,block_tracking,allow_domains,block_domains,bypass_until)
-        VALUES ($1::text::inet,$2,$3,$4,$5,CASE WHEN $6::int>0 THEN now()+make_interval(mins=>$6::int) END)
+    sqlx::query("INSERT INTO devices (ipv4,block_ads,block_tracking,block_malware,block_adult,block_gambling,allow_domains,block_domains,bypass_until)
+        VALUES ($1::text::inet,$2,$3,$7,$8,$9,$4,$5,CASE WHEN $6::int>0 THEN now()+make_interval(mins=>$6::int) END)
         ON CONFLICT (ipv4) DO UPDATE SET revision=devices.revision+1, block_ads=EXCLUDED.block_ads,
+        block_malware=EXCLUDED.block_malware,block_adult=EXCLUDED.block_adult,block_gambling=EXCLUDED.block_gambling,
         block_tracking=EXCLUDED.block_tracking,allow_domains=EXCLUDED.allow_domains,block_domains=EXCLUDED.block_domains,
         bypass_until=CASE WHEN $6::int IS NULL THEN devices.bypass_until ELSE EXCLUDED.bypass_until END,
         apply_status='pending', updated_at=now()")
         .bind(&address).bind(prefs.block_ads).bind(prefs.block_tracking).bind(allow).bind(block).bind(prefs.bypass_minutes)
+        .bind(prefs.block_malware).bind(prefs.block_adult).bind(prefs.block_gambling)
         .execute(&app.pool).await.map_err(|_|UNAVAILABLE)?;
     lookup(&app, address).await
 }
@@ -210,6 +239,16 @@ async fn main() -> anyhow::Result<()> {
         .connect(&env::var("DATABASE_URL")?)
         .await?;
     sqlx::migrate!().run(&pool).await?;
+    let hagezi = env::var_os("HAGEZI_BASE_URL")
+        .map(|v| -> anyhow::Result<_> {
+            let origin = v
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Invalid HAGEZI_BASE_URL"))?;
+            portal_origin(&origin)
+                .map_err(|_| anyhow::anyhow!("HAGEZI_BASE_URL must be an exact HTTP(S) origin"))?;
+            Ok(origin)
+        })
+        .transpose()?;
     let tracking = env::var("TRACKING_DOMAINS")
         .ok()
         .map(|v| worker::domains(&v))
@@ -218,19 +257,21 @@ async fn main() -> anyhow::Result<()> {
     let pilot = env::var_os("PILOT_IPV4")
         .map(|raw| parse_pilot(&raw.to_string_lossy()))
         .transpose()?;
+    let dns = technitium::Client::configured()?;
     let app = App {
         pilot,
-        tracking: !tracking.is_empty(),
-        enforcement: env::var("AD_DOMAINS").is_ok(),
+        tracking: hagezi.is_none() && !tracking.is_empty(),
+        hagezi: hagezi.is_some(),
+        enforcement: env::var("AD_DOMAINS").is_ok() || (hagezi.is_some() && dns.is_some()),
         pool,
         proxy: env::var("TRUSTED_PROXY")
             .ok()
             .map(|v| v.parse())
             .transpose()?,
         origin: portal_origin(&env::var("PORTAL_ORIGIN")?)?,
-        dns: technitium::Client::configured()?,
+        dns,
     };
-    if let Ok(domains) = env::var("AD_DOMAINS") {
+    if app.enforcement {
         let client = app
             .dns
             .clone()
@@ -239,8 +280,13 @@ async fn main() -> anyhow::Result<()> {
             app.pool.clone(),
             client,
             pilot,
-            worker::domains(&domains)?,
-            tracking,
+            match hagezi {
+                Some(origin) => worker::Sources::Hagezi(origin),
+                None => worker::Sources::Static {
+                    ads: worker::domains(&env::var("AD_DOMAINS")?)?,
+                    tracking,
+                },
+            },
         ));
     }
     let routes = Router::new()

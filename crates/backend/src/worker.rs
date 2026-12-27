@@ -26,15 +26,17 @@ pub fn domains(value: &str) -> Result<Vec<String>> {
     Ok(result)
 }
 
-pub async fn run(
-    pool: PgPool,
-    client: Client,
-    pilot: Option<Ipv4Addr>,
-    ads: Vec<String>,
-    tracking: Vec<String>,
-) {
+pub enum Sources {
+    Static {
+        ads: Vec<String>,
+        tracking: Vec<String>,
+    },
+    Hagezi(String),
+}
+
+pub async fn run(pool: PgPool, client: Client, pilot: Option<Ipv4Addr>, sources: Sources) {
     loop {
-        if cycle(&pool, &client, pilot, &ads, &tracking).await.is_err() {
+        if cycle(&pool, &client, pilot, &sources).await.is_err() {
             eprintln!("DNS reconciliation unavailable, retrying");
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -45,8 +47,7 @@ async fn cycle(
     pool: &PgPool,
     client: &Client,
     pilot: Option<Ipv4Addr>,
-    ads: &[String],
-    tracking: &[String],
+    sources: &Sources,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(425037601)")
@@ -59,7 +60,7 @@ async fn cycle(
     // when clearing expired pauses after DNS I/O, so saves never wait on a
     // device row lock while Technitium is unavailable.
     let devices = sqlx::query_as::<_, Rule>(
-        "SELECT host(ipv4) AS address, block_ads, block_tracking, allow_domains, block_domains,
+        "SELECT host(ipv4) AS address, block_ads, block_tracking, block_malware, block_adult, block_gambling, allow_domains, block_domains,
                 coalesce(bypass_until > now(), false) AS paused, revision
          FROM devices WHERE ($1::text IS NULL OR ipv4=$1::text::inet) ORDER BY ipv4",
     )
@@ -76,8 +77,7 @@ async fn cycle(
         let mut managed_bytes = 0;
         for rule in &devices {
             let ip = rule.address.parse::<Ipv4Addr>()?;
-            let optional = rule.optional(ads, tracking);
-            let result = policy::reconcile(&mut after, ip, !optional.is_empty(), &optional);
+            let result = policy::reconcile(&mut after, ip, &rule.filters(sources));
             valid.push(result.is_ok());
             // One large inherited list can otherwise be copied for every IP
             // before we reach the final full-document size check.
@@ -131,12 +131,48 @@ struct Rule {
     revision: i64,
     block_ads: bool,
     block_tracking: bool,
+    block_malware: bool,
+    block_adult: bool,
+    block_gambling: bool,
     paused: bool,
     block_domains: Vec<String>,
     allow_domains: Vec<String>,
 }
 
 impl Rule {
+    fn filters(&self, sources: &Sources) -> policy::Filters {
+        if self.paused {
+            return policy::Filters::default();
+        }
+        match sources {
+            Sources::Static { ads, tracking } => policy::Filters {
+                blocked: self.optional(ads, tracking),
+                ..Default::default()
+            },
+            Sources::Hagezi(origin) => {
+                let feeds: Vec<_> = [
+                    (self.block_ads || self.block_tracking, "pro"),
+                    (self.block_malware, "tif"),
+                    (self.block_adult, "nsfw"),
+                    (self.block_gambling, "gambling"),
+                ]
+                .into_iter()
+                .filter(|(selected, _)| *selected)
+                .map(|(_, name)| format!("{origin}/{name}.txt"))
+                .collect();
+                policy::Filters {
+                    blocked: self.optional(&[], &[]),
+                    allowed: if feeds.is_empty() {
+                        vec![]
+                    } else {
+                        self.allow_domains.clone()
+                    },
+                    feeds,
+                }
+            }
+        }
+    }
+
     fn optional(&self, ads: &[String], tracking: &[String]) -> Vec<String> {
         if self.paused {
             return vec![];
@@ -165,6 +201,31 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn individual_feeds_preserve_legacy_tracking_and_pause() {
+        let source = Sources::Hagezi("http://dns-feeds:8080".into());
+        let mut rule = Rule {
+            allow_domains: vec!["allowed.test".into()],
+            ..Default::default()
+        };
+        assert_eq!(rule.filters(&source), policy::Filters::default());
+        for (i, name) in ["pro", "pro", "tif", "nsfw", "gambling"].iter().enumerate() {
+            rule.block_ads = i == 0;
+            rule.block_tracking = i == 1;
+            rule.block_malware = i == 2;
+            rule.block_adult = i == 3;
+            rule.block_gambling = i == 4;
+            let filters = rule.filters(&source);
+            assert_eq!(filters.feeds, [format!("http://dns-feeds:8080/{name}.txt")]);
+            assert_eq!(filters.allowed, ["allowed.test"]);
+        }
+        rule.block_ads = true;
+        rule.block_tracking = true;
+        assert_eq!(rule.filters(&source).feeds.len(), 2);
+        rule.paused = true;
+        assert_eq!(rule.filters(&source), policy::Filters::default());
+    }
 
     #[test]
     fn rejects_invalid_labels_and_preserves_dns_length_limits() {
