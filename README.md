@@ -305,3 +305,5 @@ Review the original profile separately before provisioning. Do not execute
 untrusted directives. Each independently selectable exit needs its own
 verified tunnel, gateway, alias, policy and NAT. The current portal has only
 one alias. An empty country result must never silently select another country.
+
+VPN_PILOT_IPV6 optionally pairs one stable global IPv6 address with VPN_PILOT_IPV4. Configure a matching IPv6 internet block on that alias. New or rotated IPv6 addresses are not covered. Verify both addresses before use and turn off before changing them.

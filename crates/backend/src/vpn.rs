@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Result, ensure};
 use dns_controller_shared::{VpnChange, VpnState};
+use std::net::{IpAddr, Ipv6Addr};
 use std::{collections::HashSet, time::Duration};
 
 pub async fn state(pool: &PgPool, ip: &str) -> Result<VpnState, Error> {
@@ -57,6 +58,7 @@ pub struct Client {
     alias: String,
     key: String,
     secret: String,
+    pilot_v6: Option<Ipv6Addr>,
 }
 
 #[derive(serde::Deserialize)]
@@ -70,11 +72,21 @@ struct Entry {
 }
 
 impl Page {
-    fn members(self) -> Result<HashSet<Ipv4Addr>> {
+    fn members(self) -> Result<HashSet<IpAddr>> {
         ensure!(self.total == self.rows.len(), "incomplete alias list");
         self.rows
             .into_iter()
-            .map(|r| Ok(r.ip.strip_suffix("/32").unwrap_or(&r.ip).parse()?))
+            .map(|r| {
+                let (host, mask) =
+                    r.ip.split_once('/')
+                        .map_or((r.ip.as_str(), None), |(h, m)| (h, Some(m)));
+                let ip = host.parse::<IpAddr>()?;
+                ensure!(
+                    mask.is_none_or(|m| m == if ip.is_ipv4() { "32" } else { "128" }),
+                    "Not a host"
+                );
+                Ok(ip)
+            })
             .collect()
     }
 }
@@ -114,7 +126,17 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?;
+        let pilot_v6 = env::var_os("VPN_PILOT_IPV6")
+            .map(|ip| ip.to_string_lossy().parse::<Ipv6Addr>())
+            .transpose()?;
+        if let Some(ip) = pilot_v6 {
+            ensure!(
+                env::var_os("VPN_PILOT_IPV4").is_some() && ip.segments()[0] >> 13 == 1,
+                "Expected paired pilot IPv4 and global IPv6"
+            );
+        }
         Ok(Some(Self {
+            pilot_v6,
             http,
             url,
             alias,
@@ -133,7 +155,7 @@ impl Client {
             )
             .basic_auth(&self.key, Some(&self.secret))
     }
-    async fn list(&self) -> Result<HashSet<Ipv4Addr>> {
+    async fn list(&self) -> Result<HashSet<IpAddr>> {
         self.request(reqwest::Method::GET, "list")
             .send()
             .await?
@@ -142,7 +164,7 @@ impl Client {
             .await?
             .members()
     }
-    async fn set(&self, ip: Ipv4Addr, enabled: bool) -> Result<()> {
+    async fn set(&self, ip: IpAddr, enabled: bool) -> Result<()> {
         let result = self
             .request(
                 reqwest::Method::POST,
@@ -157,6 +179,17 @@ impl Client {
         ensure!(result["status"] == "done", "alias write rejected");
         Ok(())
     }
+}
+
+fn targets(ip: Ipv4Addr, v6: Option<Ipv6Addr>, enabled: bool) -> Vec<IpAddr> {
+    let mut addresses = vec![IpAddr::V4(ip)];
+    if let Some(v) = v6 {
+        addresses.push(IpAddr::V6(v));
+    }
+    if enabled {
+        addresses.reverse();
+    }
+    addresses
 }
 
 async fn reconcile(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> Result<()> {
@@ -182,10 +215,13 @@ async fn reconcile(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> R
     if let Ok(current) = &members {
         for (ip, enabled, _) in &rows {
             let address = ip.parse::<Ipv4Addr>()?;
-            if current.contains(&address) != *enabled {
-                changed = true;
-                if client.set(address, *enabled).await.is_err() {
-                    eprintln!("VPN alias update failed, checking membership");
+            for address in targets(address, client.pilot_v6, *enabled) {
+                if current.contains(&address) != *enabled {
+                    changed = true;
+                    if client.set(address, *enabled).await.is_err() {
+                        eprintln!("VPN alias update failed, checking membership");
+                        break;
+                    }
                 }
             }
         }
@@ -195,9 +231,11 @@ async fn reconcile(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> R
     }
     for (ip, enabled, revision) in rows {
         let address = ip.parse::<Ipv4Addr>()?;
-        let confirmed = members
-            .as_ref()
-            .is_ok_and(|set| set.contains(&address) == enabled);
+        let confirmed = members.as_ref().is_ok_and(|set| {
+            targets(address, client.pilot_v6, enabled)
+                .iter()
+                .all(|ip| set.contains(ip) == enabled)
+        });
         sqlx::query(
             "UPDATE vpn_preferences SET status=$1,checked_at=clock_timestamp()
              WHERE ipv4=$2::text::inet AND revision=$3",
@@ -226,6 +264,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pilot_blocks_v6_first_and_releases_it_last() {
+        let v4 = Ipv4Addr::new(10, 0, 0, 2);
+        let v6 = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            targets(v4, Some(v6), true),
+            [IpAddr::V6(v6), IpAddr::V4(v4)]
+        );
+        assert_eq!(
+            targets(v4, Some(v6), false),
+            [IpAddr::V4(v4), IpAddr::V6(v6)]
+        );
+    }
+    #[test]
     fn only_complete_host_lists_are_accepted() {
         let parse = |json: &str| serde_json::from_str::<Page>(json).unwrap().members();
         assert!(parse(r#"{"total":1,"rows":[]}"#).is_err());
@@ -233,7 +284,7 @@ mod tests {
         assert!(
             parse(r#"{"total":1,"rows":[{"ip":"10.0.0.2/32"}]}"#)
                 .unwrap()
-                .contains(&Ipv4Addr::new(10, 0, 0, 2))
+                .contains(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
         );
     }
 
@@ -322,13 +373,14 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
         let client = Client {
+            pilot_v6: None,
             url,
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             alias: "VPN".into(),
             key: "test".into(),
             secret: "test".into(),
         };
-        let ip = Ipv4Addr::new(10, 0, 0, 2);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         client.set(ip, true).await.unwrap();
         assert!(client.list().await.unwrap().contains(&ip));
         assert!(client.set(ip, false).await.is_err());
