@@ -37,12 +37,26 @@ pub struct Preferences {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnState>,
     pub bypass_seconds: i64,
     pub tracking_available: bool,
     #[serde(default)]
     pub hagezi_available: bool,
     pub enforcement: bool,
     pub preferences: Option<Preferences>,
+    pub status: Option<ApplyStatus>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VpnChange {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct VpnState {
+    pub enabled: bool,
     pub status: Option<ApplyStatus>,
 }
 

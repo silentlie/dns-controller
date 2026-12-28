@@ -1,5 +1,6 @@
 mod policy;
 mod technitium;
+mod vpn;
 mod worker;
 
 use axum::{
@@ -19,6 +20,7 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 #[derive(Clone)]
 struct App {
     pool: PgPool,
+    vpn: bool,
     tracking: bool,
     hagezi: bool,
     enforcement: bool,
@@ -95,6 +97,11 @@ async fn lookup(app: &App, address: String) -> Result<Json<Device>, Error> {
     .map_err(|_| UNAVAILABLE)?;
     let in_scope = app.pilot.is_none_or(|ip| ip.to_string() == address);
     let mut device = Device {
+        vpn: if app.vpn && in_scope {
+            Some(vpn::state(&app.pool, &address).await?)
+        } else {
+            None
+        },
         address,
         preferences: None,
         status: None,
@@ -160,16 +167,19 @@ fn portal_origin(raw: &str) -> anyhow::Result<HeaderValue> {
     Ok(raw.parse()?)
 }
 
-async fn save(
-    State(app): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Json(prefs): Json<Preferences>,
-) -> Result<Json<Device>, Error> {
+fn write_address(
+    app: &App,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    require_address: bool,
+) -> Result<String, Error> {
     if !headers.get_all(header::ORIGIN).iter().eq([&app.origin]) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let address = address(peer, &headers, app.proxy)?;
+    let address = address(peer, headers, app.proxy)?;
+    if require_address && !headers.contains_key("x-expected-address") {
+        return Err(StatusCode::CONFLICT);
+    }
     let mut expected = headers.get_all("x-expected-address").iter();
     if expected
         .next()
@@ -178,6 +188,16 @@ async fn save(
     {
         return Err(StatusCode::CONFLICT);
     }
+    Ok(address)
+}
+
+async fn save(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(prefs): Json<Preferences>,
+) -> Result<Json<Device>, Error> {
+    let address = write_address(&app, peer, &headers, false)?;
     if !matches!(prefs.bypass_minutes, None | Some(0 | 15 | 60))
         || (prefs.block_tracking && !app.tracking)
         || (!app.hagezi && (prefs.block_malware || prefs.block_adult || prefs.block_gambling))
@@ -258,7 +278,9 @@ async fn main() -> anyhow::Result<()> {
         .map(|raw| parse_pilot(&raw.to_string_lossy()))
         .transpose()?;
     let dns = technitium::Client::configured()?;
+    let vpn = vpn::Client::configured()?;
     let app = App {
+        vpn: vpn.is_some(),
         pilot,
         tracking: hagezi.is_none() && !tracking.is_empty(),
         hagezi: hagezi.is_some(),
@@ -289,9 +311,13 @@ async fn main() -> anyhow::Result<()> {
             },
         ));
     }
+    if let Some(client) = vpn {
+        tokio::spawn(vpn::run(app.pool.clone(), client, pilot));
+    }
     let routes = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))
+        .route("/api/device/vpn", axum::routing::put(vpn::save))
         .route("/api/device", get(read).put(save))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,

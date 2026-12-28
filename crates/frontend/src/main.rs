@@ -5,8 +5,13 @@ use std::time::Duration;
 
 const MOVED: &str = "Your network address changed. Discard your draft or return to the original network and refresh.";
 
+enum Change {
+    Dns(Preferences),
+    Vpn(dns_controller_shared::VpnChange),
+}
+
 async fn request(
-    change: Option<Preferences>,
+    change: Option<Change>,
     address: String,
     signal: &web_sys::AbortSignal,
 ) -> Result<Device, &'static str> {
@@ -17,7 +22,16 @@ async fn request(
                 .send()
                 .await
         }
-        Some(prefs) => {
+        Some(Change::Vpn(change)) => {
+            Request::put("/api/device/vpn")
+                .header("X-Expected-Address", &address)
+                .abort_signal(Some(signal))
+                .json(&change)
+                .map_err(|_| "Could not encode VPN settings.")?
+                .send()
+                .await
+        }
+        Some(Change::Dns(prefs)) => {
             Request::put("/api/device")
                 .header("X-Expected-Address", &address)
                 .abort_signal(Some(signal))
@@ -90,7 +104,7 @@ fn Portal() -> impl IntoView {
         }
         prefs
     };
-    let update = move |change: Option<Preferences>, background: bool| {
+    let submit = move |change: Option<Change>, background: bool| {
         if busy.get_untracked() || (background && polling.get_untracked()) {
             return;
         }
@@ -140,6 +154,9 @@ fn Portal() -> impl IntoView {
             busy.set(false);
         });
     };
+    let update =
+        move |prefs: Option<Preferences>, background| submit(prefs.map(Change::Dns), background);
+    let vpn = move || device.with(|d| d.as_ref().and_then(|d| d.vpn));
     update(None, false);
     let tick = set_interval_with_handle(
         move || seconds.update(|s| *s = (*s - 1).max(0)),
@@ -183,7 +200,7 @@ fn Portal() -> impl IntoView {
                 if let Ok(Some(s))=window().local_storage(){let _=s.set_item("theme",if dark.get_untracked(){"dark"}else{"light"});}
             }>{move || if dark.get(){"Light mode"}else{"Dark mode"}}</button>
           </header>
-          <div class="title"><div><small>"THIS DEVICE"</small><h1>"DNS filtering"</h1></div>
+          <div class="title"><div><small>"THIS DEVICE"</small><h1>{move || if vpn().is_some() {"DNS filtering and VPN"} else {"DNS filtering"}}</h1></div>
           <code>{move || device.get().map(|d|d.address).unwrap_or_default()}</code></div>
           <aside class:warning=move || !error.get().is_empty() || device.get().is_some_and(|d|d.status==Some(ApplyStatus::Failed))>
             <span role="status">{move || {
@@ -203,6 +220,24 @@ fn Portal() -> impl IntoView {
           </aside>
           <div class="grid">
             <div>
+              <Show when=move || vpn().is_some()>
+                <section>
+                  <div class="row"><h2>"VPN routing"</h2>
+                    <button class="switch" role="switch" aria-label="Use VPN"
+                      aria-checked=move || vpn().is_some_and(|v|v.enabled).to_string()
+                      disabled=disabled on:click=move |_| {
+                        if let Some(v)=vpn(){submit(Some(Change::Vpn(dns_controller_shared::VpnChange{enabled:!v.enabled})),false)}
+                      }></button>
+                  </div>
+                  <p role="status">{move || match vpn().and_then(|v|v.status){
+                    Some(ApplyStatus::Applied)=>"VPN alias membership checked.",
+                    Some(ApplyStatus::Pending)=>"Waiting for firewall confirmation…",
+                    Some(ApplyStatus::Failed)=>"Policy unconfirmed. Retrying…",
+                    None=>"No VPN preference saved.",
+                  }}</p>
+                  <p>"The switch sets your preference for new connections. It does not check tunnel health."</p>
+                </section>
+              </Show>
               <section><h2>"Categories"</h2>
                 <Show when=hagezi>
                   <div class="row"><div><b>"Ads & Trackers"</b><p>"HaGeZi Pro blocks ads, analytics and tracking domains."</p></div>

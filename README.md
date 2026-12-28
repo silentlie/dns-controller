@@ -249,3 +249,40 @@ Use an empty LAN base for personal exceptions. The worker refuses feed
 exceptions that could override inherited restrictions. Back up Postgres
 and the resolver configuration together before migration 0004. Restore
 both before reverting to an older binary.
+
+## Optional VPN routing
+
+The same portal can manage a dedicated OPNsense external alias. With all four
+settings absent, the VPN switch is hidden and VPN writes are denied. Partial
+configuration fails startup. No new database or service is needed.
+
+1. Configure [selective routing](https://docs.opnsense.org/manual/how-tos/wireguard-selective-routing.html)
+   using a dedicated **External** alias for individual IPv4 hosts. Begin with
+   an empty test alias. Configure gateway, NAT, local exceptions, DNS, IPv6
+   and gateway failure behavior separately. Keep mandatory restrictions in force.
+2. Pass OPNSENSE_URL (exact HTTPS origin), OPNSENSE_KEY, OPNSENSE_SECRET and
+   VPN_ALIAS (e.g. VPN_CLIENTS) to the backend at runtime. Use a trusted
+   certificate and dedicated API account with alias utility access. Keep keys
+   server-side. The controller calls GET list and POST add/delete under
+   /api/firewall/alias_util. Test against your firmware before routing traffic.
+3. Start with PILOT_IPV4 set to a reserved private client IP. This limits
+   both DNS enforcement and VPN management. Confirm the portal displays the
+   correct source address. Enable, verify membership in OPNsense, then disable
+   and verify removal. Test new connections and actual egress from the client
+   before widening access. Shared or reassigned addresses share preferences.
+4. Disable VPN preferences and verify removal before changing aliases,
+   narrowing pilot scope or removing credentials. Existing entries outside
+   the managed scope are left untouched.
+
+GET /api/device includes vpn.enabled (desired state) and vpn.status for
+eligible clients. A null status means no saved preference. PUT /api/device/vpn
+takes only `{"enabled":true}` or `{"enabled":false}` with application/json,
+the configured Origin and a required X-Expected-Address matching the client.
+DNS updates and DNS pause never change VPN preferences.
+
+The worker compares saved preferences with the alias every ten seconds after
+each pass. It retries drift, including after firewall restarts. Applied means
+alias membership matched at last readback. Existing connections can keep
+their previous route. This feature does not guarantee tunnel availability,
+block WAN fallback during recovery, or verify public IP. Readiness checks
+remain independent of OPNsense. Check VPN status separately.
