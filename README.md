@@ -286,3 +286,21 @@ alias membership matched at last readback. Existing connections can keep
 their previous route. This feature does not guarantee tunnel availability,
 block WAN fallback during recovery, or verify public IP. Readiness checks
 remain independent of OPNsense. Check VPN status separately.
+
+### Inspect candidate exits offline
+
+Run these operator commands outside the portal. Keep private profiles outside
+the checkout. Each command prints IPv4 endpoint metadata only. Neither command
+installs a tunnel, verifies the operator, or makes an exit selectable.
+
+```sh
+cargo run --locked -p dns-controller-backend --example vpn_catalog -- file /private/export.ovpn
+curl -fsS --max-time 20 https://www.vpngate.net/api/iphone/ | cargo run --locked -p dns-controller-backend --example vpn_catalog -- vpngate VN
+```
+
+The file reader accepts single IPv4 remotes from OVPNSpider or another
+OpenVPN exporter. The directory reader accepts VPN Gate CSV on stdin.
+Review the original profile separately before provisioning. Do not execute
+untrusted directives. Each independently selectable exit needs its own
+verified tunnel, gateway, alias, policy and NAT. The current portal has only
+one alias. An empty country result must never silently select another country.
