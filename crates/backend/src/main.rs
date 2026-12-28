@@ -21,6 +21,7 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 struct App {
     pool: PgPool,
     vpn: bool,
+    vpn_pilot: Option<Ipv4Addr>,
     tracking: bool,
     hagezi: bool,
     enforcement: bool,
@@ -28,6 +29,12 @@ struct App {
     proxy: Option<Ipv4Addr>,
     origin: HeaderValue,
     dns: Option<technitium::Client>,
+}
+
+impl App {
+    fn vpn_available(&self, address: &str) -> bool {
+        self.vpn && self.vpn_pilot.is_none_or(|ip| ip.to_string() == address)
+    }
 }
 
 type Error = StatusCode;
@@ -97,7 +104,7 @@ async fn lookup(app: &App, address: String) -> Result<Json<Device>, Error> {
     .map_err(|_| UNAVAILABLE)?;
     let in_scope = app.pilot.is_none_or(|ip| ip.to_string() == address);
     let mut device = Device {
-        vpn: if app.vpn && in_scope {
+        vpn: if app.vpn_available(&address) {
             Some(vpn::state(&app.pool, &address).await?)
         } else {
             None
@@ -279,8 +286,17 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
     let dns = technitium::Client::configured()?;
     let vpn = vpn::Client::configured()?;
+    let vpn_pilot = env::var_os("VPN_PILOT_IPV4")
+        .map(|raw| parse_pilot(&raw.to_string_lossy()))
+        .transpose()?
+        .or(pilot);
+    anyhow::ensure!(
+        pilot.is_none() || pilot == vpn_pilot,
+        "VPN_PILOT_IPV4 conflicts with PILOT_IPV4"
+    );
     let app = App {
         vpn: vpn.is_some(),
+        vpn_pilot,
         pilot,
         tracking: hagezi.is_none() && !tracking.is_empty(),
         hagezi: hagezi.is_some(),
@@ -312,7 +328,7 @@ async fn main() -> anyhow::Result<()> {
         ));
     }
     if let Some(client) = vpn {
-        tokio::spawn(vpn::run(app.pool.clone(), client, pilot));
+        tokio::spawn(vpn::run(app.pool.clone(), client, vpn_pilot));
     }
     let routes = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))

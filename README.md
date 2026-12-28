@@ -265,8 +265,9 @@ configuration fails startup. No new database or service is needed.
    certificate and dedicated API account with alias utility access. Keep keys
    server-side. The controller calls GET list and POST add/delete under
    /api/firewall/alias_util. Test against your firmware before routing traffic.
-3. Start with PILOT_IPV4 set to a reserved private client IP. This limits
-   both DNS enforcement and VPN management. Confirm the portal displays the
+3. Set VPN_PILOT_IPV4 to a reserved private client IP to limit VPN access
+   while keeping LAN-wide DNS enforcement. PILOT_IPV4 still limits both
+   services and must match if both are set. Confirm the portal displays the
    correct source address. Enable, verify membership in OPNsense, then disable
    and verify removal. Test new connections and actual egress from the client
    before widening access. Shared or reassigned addresses share preferences.

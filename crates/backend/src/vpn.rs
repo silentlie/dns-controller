@@ -35,7 +35,7 @@ pub async fn save(
     Json(change): Json<VpnChange>,
 ) -> Result<Json<Device>, Error> {
     let ip = write_address(&app, peer, &headers, true)?;
-    if !app.vpn || app.pilot.is_some_and(|p| p.to_string() != ip) {
+    if !app.vpn_available(&ip) {
         return Err(StatusCode::FORBIDDEN);
     }
     sqlx::query(
@@ -245,7 +245,8 @@ mod tests {
                 .unwrap(),
             proxy: Some(Ipv4Addr::LOCALHOST),
             origin: HeaderValue::from_static("https://home.test"),
-            pilot: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            pilot: None,
+            vpn_pilot: Some(Ipv4Addr::new(10, 0, 0, 1)),
             vpn: true,
             dns: None,
             enforcement: false,
@@ -281,7 +282,9 @@ mod tests {
             .unwrap_err(),
             StatusCode::FORBIDDEN
         );
-        app.pilot = None;
+        assert!(app.vpn_available("10.0.0.1"));
+        assert!(!app.vpn_available("10.0.0.2"));
+        app.vpn_pilot = None;
         app.vpn = false;
         assert_eq!(
             save(
