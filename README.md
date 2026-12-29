@@ -279,7 +279,14 @@ GET /api/device includes vpn.enabled (desired state) and vpn.status for
 eligible clients. A null status means no saved preference. PUT /api/device/vpn
 takes only `{"enabled":true}` or `{"enabled":false}` with application/json,
 the configured Origin and a required X-Expected-Address matching the client.
-DNS updates and DNS pause never change VPN preferences.
+DNS updates and DNS pause never change VPN preferences. A pending change
+without confirmation for one minute is reported as failed. The worker
+continues to retry the saved preference.
+
+With a paired pilot, the worker reads back the IPv6 alias entry before
+adding IPv4. On disable it confirms IPv4 removal before removing IPv6.
+If either step fails, check both addresses in the firewall alias. A partial
+update can leave IPv6 blocked until the next successful pass.
 
 The worker compares saved preferences with the alias every ten seconds after
 each pass. It retries drift, including after firewall restarts. Applied means

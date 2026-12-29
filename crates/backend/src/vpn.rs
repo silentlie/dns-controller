@@ -6,7 +6,7 @@ use std::{collections::HashSet, time::Duration};
 
 pub async fn state(pool: &PgPool, ip: &str) -> Result<VpnState, Error> {
     let row = sqlx::query_as::<_, (bool, String)>(
-        "SELECT enabled, CASE WHEN checked_at < now()-interval '1 minute'
+        "SELECT enabled, CASE WHEN checked_at IS NULL OR checked_at < now()-interval '1 minute'
             THEN 'failed' ELSE status END FROM vpn_preferences WHERE ipv4=$1::text::inet",
     )
     .bind(ip)
@@ -40,9 +40,9 @@ pub async fn save(
         return Err(StatusCode::FORBIDDEN);
     }
     sqlx::query(
-        "INSERT INTO vpn_preferences(ipv4,enabled) VALUES ($1::text::inet,$2)
+        "INSERT INTO vpn_preferences(ipv4,enabled,checked_at) VALUES ($1::text::inet,$2,now())
          ON CONFLICT(ipv4) DO UPDATE SET enabled=excluded.enabled,
-           revision=vpn_preferences.revision+1,status='pending',checked_at=NULL",
+           revision=vpn_preferences.revision+1,status='pending',checked_at=now()",
     )
     .bind(&ip)
     .bind(change.enabled)
@@ -164,6 +164,27 @@ impl Client {
             .await?
             .members()
     }
+    async fn sync_pair(
+        &self,
+        ip: Ipv4Addr,
+        v6: Ipv6Addr,
+        enabled: bool,
+    ) -> Result<HashSet<IpAddr>> {
+        let mut members = self.list().await?;
+        for address in targets(ip, Some(v6), enabled) {
+            if members.contains(&address) != enabled {
+                self.set(address, enabled).await?;
+                // Confirm the first change before routing IPv4 or releasing IPv6.
+                members = self.list().await?;
+                ensure!(
+                    members.contains(&address) == enabled,
+                    "Alias change not visible"
+                );
+            }
+        }
+        Ok(members)
+    }
+
     async fn set(&self, ip: IpAddr, enabled: bool) -> Result<()> {
         let result = self
             .request(
@@ -202,7 +223,8 @@ async fn reconcile(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> R
     }
     let rows = sqlx::query_as::<_, (String, bool, i64)>(
         "SELECT host(ipv4),enabled,revision FROM vpn_preferences
-         WHERE $1::text IS NULL OR ipv4=$1::text::inet ORDER BY checked_at NULLS FIRST,ipv4",
+         WHERE $1::text IS NULL OR ipv4=$1::text::inet
+         ORDER BY (status='pending') DESC,checked_at NULLS FIRST,ipv4",
     )
     .bind(pilot.map(|p| p.to_string()))
     .fetch_all(&mut *tx)
@@ -210,25 +232,30 @@ async fn reconcile(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> R
     if rows.is_empty() {
         return Ok(());
     }
-    let mut members = client.list().await;
-    let mut changed = false;
-    if let Ok(current) = &members {
-        for (ip, enabled, _) in &rows {
-            let address = ip.parse::<Ipv4Addr>()?;
-            for address in targets(address, client.pilot_v6, *enabled) {
+    let members = if let Some(v6) = client.pilot_v6 {
+        let [(ip, enabled, _)] = rows.as_slice() else {
+            anyhow::bail!("Expected one paired VPN pilot");
+        };
+        client.sync_pair(ip.parse()?, v6, *enabled).await
+    } else {
+        let mut members = client.list().await;
+        let mut changed = false;
+        if let Ok(current) = &members {
+            for (ip, enabled, _) in &rows {
+                let address = IpAddr::V4(ip.parse()?);
                 if current.contains(&address) != *enabled {
                     changed = true;
                     if client.set(address, *enabled).await.is_err() {
                         eprintln!("VPN alias update failed, checking membership");
-                        break;
                     }
                 }
             }
         }
-    }
-    if changed {
-        members = client.list().await
-    }
+        if changed {
+            members = client.list().await
+        }
+        members
+    };
     for (ip, enabled, revision) in rows {
         let address = ip.parse::<Ipv4Addr>()?;
         let confirmed = members.as_ref().is_ok_and(|set| {
@@ -349,6 +376,55 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert!(serde_json::from_str::<VpnChange>(r#"{"enabled":true,"ip":"10.0.0.1"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn ineffective_first_write_stops_pair_transition() {
+        use std::sync::{Arc, Mutex};
+        let v4 = Ipv4Addr::new(10, 0, 0, 2);
+        let v6 = "2001:db8::1".parse().unwrap();
+        for enabled in [true, false] {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let log = writes.clone();
+            let api = Router::new()
+                .route(
+                    "/api/firewall/alias_util/list/VPN",
+                    get(move || async move {
+                        let rows = if enabled {
+                            vec![]
+                        } else {
+                            vec![serde_json::json!({"ip":v4}), serde_json::json!({"ip":v6})]
+                        };
+                        Json(serde_json::json!({"total":rows.len(),"rows":rows}))
+                    }),
+                )
+                .route(
+                    "/api/firewall/alias_util/{action}/VPN",
+                    axum::routing::post(move |body: String| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({"status":"done"}))
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+            let client = Client {
+                pilot_v6: Some(v6),
+                url,
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                alias: "VPN".into(),
+                key: "test".into(),
+                secret: "test".into(),
+            };
+            assert!(client.sync_pair(v4, v6, enabled).await.is_err());
+            let expected = if enabled {
+                "address=2001%3Adb8%3A%3A1"
+            } else {
+                "address=10.0.0.2"
+            };
+            assert_eq!(*writes.lock().unwrap(), [expected]);
+            server.abort();
+        }
     }
 
     #[tokio::test]
