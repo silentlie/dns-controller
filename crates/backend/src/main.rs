@@ -299,14 +299,18 @@ async fn main() -> anyhow::Result<()> {
     );
     let vpn_feeds_url = env::var_os("VPN_FEEDS_URL")
         .map(|v| -> anyhow::Result<_> {
-            let origin = v
+            let raw = v
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("Invalid VPN_FEEDS_URL"))?;
-            portal_origin(&origin)
-                .map_err(|_| anyhow::anyhow!("VPN_FEEDS_URL must be an exact HTTP(S) origin"))?;
-            Ok(origin)
+            let parsed = reqwest::Url::parse(&raw)?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https"),
+                "VPN_FEEDS_URL must be HTTP(S)"
+            );
+            Ok(raw)
         })
-        .transpose()?;
+        .transpose()?
+        .or_else(|| vpn.is_some().then(|| vpn::DEFAULT_VPNGATE_URL.into()));
     if let Ok(raw_slots) = env::var("VPN_SLOTS_JSON") {
         let slots = vpn_slots::parse_slots_json(&raw_slots)?;
         vpn::seed_slots(&pool, &slots).await?;
@@ -346,6 +350,9 @@ async fn main() -> anyhow::Result<()> {
         ));
     }
     if let Some(client) = vpn {
+        if let Some(catalog_url) = app.vpn_feeds_url.clone() {
+            tokio::spawn(vpn::run_catalog(app.pool.clone(), catalog_url));
+        }
         tokio::spawn(vpn::run(app.pool.clone(), client, vpn_pilot));
     }
     let routes = Router::new()

@@ -284,22 +284,29 @@ pub async fn refresh_servers(
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|_| UNAVAILABLE)?;
-    let _ = http.post(format!("{base_url}/refresh")).send().await;
     sync_catalog(&app.pool, &http, base_url)
         .await
         .map_err(|_| UNAVAILABLE)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn sync_catalog(pool: &PgPool, http: &reqwest::Client, base_url: &str) -> Result<usize> {
-    let csv = http
-        .get(format!("{base_url}/vpngate.csv"))
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let records = crate::providers::vpngate::parse_catalog(&csv)?;
+pub const DEFAULT_VPNGATE_URL: &str = "https://www.vpngate.net/api/iphone/";
+const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+
+pub async fn sync_catalog(pool: &PgPool, http: &reqwest::Client, url: &str) -> Result<usize> {
+    let fetch_url = if url.ends_with(".csv") || url.contains("/api/iphone") {
+        url.to_string()
+    } else {
+        format!("{url}/vpngate.csv")
+    };
+    let response = http.get(&fetch_url).send().await?.error_for_status()?;
+    if let Some(len) = response.content_length() {
+        ensure!(len <= MAX_CATALOG_BYTES as u64, "VPN catalog too large");
+    }
+    let body = response.bytes().await?;
+    ensure!(body.len() <= MAX_CATALOG_BYTES, "VPN catalog too large");
+    let csv = std::str::from_utf8(&body)?;
+    let records = crate::providers::vpngate::parse_catalog(csv)?;
     let count = records.len();
     for r in records {
         sqlx::query(
@@ -452,25 +459,46 @@ impl Client {
             secret,
         }))
     }
-    fn request(&self, method: reqwest::Method, action: &str) -> reqwest::RequestBuilder {
+    fn request_alias(
+        &self,
+        method: reqwest::Method,
+        action: &str,
+        alias: &str,
+    ) -> reqwest::RequestBuilder {
         self.http
             .request(
                 method,
-                format!(
-                    "{}/api/firewall/alias_util/{}/{}",
-                    self.url, action, self.alias
-                ),
+                format!("{}/api/firewall/alias_util/{}/{}", self.url, action, alias),
             )
             .basic_auth(&self.key, Some(&self.secret))
     }
-    async fn list(&self) -> Result<HashSet<IpAddr>> {
-        self.request(reqwest::Method::GET, "list")
+    async fn list_alias(&self, alias: &str) -> Result<HashSet<IpAddr>> {
+        self.request_alias(reqwest::Method::GET, "list", alias)
             .send()
             .await?
             .error_for_status()?
             .json::<Page>()
             .await?
             .members()
+    }
+    async fn list(&self) -> Result<HashSet<IpAddr>> {
+        self.list_alias(&self.alias).await
+    }
+    async fn set_alias(&self, alias: &str, ip: IpAddr, enabled: bool) -> Result<()> {
+        let result = self
+            .request_alias(
+                reqwest::Method::POST,
+                if enabled { "add" } else { "delete" },
+                alias,
+            )
+            .form(&[("address", ip.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        ensure!(result["status"] == "done", "alias write rejected");
+        Ok(())
     }
     async fn sync_pair(
         &self,
@@ -494,19 +522,7 @@ impl Client {
     }
 
     async fn set(&self, ip: IpAddr, enabled: bool) -> Result<()> {
-        let result = self
-            .request(
-                reqwest::Method::POST,
-                if enabled { "add" } else { "delete" },
-            )
-            .form(&[("address", ip.to_string())])
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<serde_json::Value>()
-            .await?;
-        ensure!(result["status"] == "done", "alias write rejected");
-        Ok(())
+        self.set_alias(&self.alias, ip, enabled).await
     }
 
     #[allow(dead_code)]
@@ -639,10 +655,263 @@ async fn reconcile(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> R
     Ok(())
 }
 
+pub async fn run_catalog(pool: PgPool, url: String) {
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("internet-controller/1.0")
+        .build()
+    else {
+        eprintln!("Failed to build VPN catalog HTTP client");
+        return;
+    };
+    loop {
+        match sync_catalog(&pool, &http, &url).await {
+            Ok(n) => eprintln!("VPN catalog refreshed: {n} compatible servers"),
+            Err(err) => eprintln!("VPN catalog refresh failed: {err}"),
+        }
+        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+    }
+}
+
+async fn reconcile_slots(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>) -> Result<bool> {
+    use crate::vpn_slots::{Allocation, SlotRunState, SlotSnapshot, allocate_slot};
+    let mut tx = pool.begin().await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(82510132)")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Ok(true);
+    }
+    type SlotRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    );
+    let slot_rows = sqlx::query_as::<_, SlotRow>(
+        "SELECT slot_id, instance_uuid::text, alias_name, desired_country, active_server_id, state
+         FROM vpn_slots ORDER BY slot_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if slot_rows.is_empty() {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let mut snapshots: Vec<SlotSnapshot> = slot_rows
+        .iter()
+        .map(|(slot_id, _, _, cc, _, st)| SlotSnapshot {
+            slot_id: slot_id.clone(),
+            country_code: cc.clone(),
+            state: match st.as_str() {
+                "switching" => SlotRunState::Switching,
+                "connected" => SlotRunState::Connected,
+                "failed" => SlotRunState::Failed,
+                _ => SlotRunState::Idle,
+            },
+        })
+        .collect();
+    let alias_by_slot: std::collections::HashMap<String, String> = slot_rows
+        .iter()
+        .map(|(id, _, alias, _, _, _)| (id.clone(), alias.clone()))
+        .collect();
+    let uuid_by_slot: std::collections::HashMap<String, String> = slot_rows
+        .iter()
+        .map(|(id, uuid, _, _, _, _)| (id.clone(), uuid.clone()))
+        .collect();
+
+    type PrefRow = (
+        String,
+        bool,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+    );
+    let prefs = sqlx::query_as::<_, PrefRow>(
+        "SELECT host(ipv4), enabled, revision, country_code, server_mode, pinned_server_id, assigned_slot_id
+         FROM vpn_preferences
+         WHERE $1::text IS NULL OR ipv4 = $1::text::inet
+         ORDER BY (status='pending') DESC, checked_at NULLS FIRST, ipv4",
+    )
+    .bind(pilot.map(|p| p.to_string()))
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut need_reconfigure = false;
+    let mut active_slots = HashSet::<String>::new();
+
+    for (ip_str, enabled, revision, country_code, server_mode, pinned_server_id, current_slot) in
+        prefs
+    {
+        let ip_addr = IpAddr::V4(ip_str.parse()?);
+        if !enabled {
+            if let Some(old_slot) = current_slot.as_deref()
+                && let Some(old_alias) = alias_by_slot.get(old_slot)
+            {
+                let _ = client.set_alias(old_alias, ip_addr, false).await;
+            }
+            sqlx::query(
+                "UPDATE vpn_preferences SET assigned_slot_id = NULL, status = 'applied', checked_at = clock_timestamp()
+                 WHERE ipv4 = $1::text::inet AND revision = $2",
+            )
+            .bind(&ip_str)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
+            continue;
+        }
+        let Some(cc) = country_code else {
+            // Legacy toggle-only device without a selected country: keep on default alias.
+            let _ = client.set(ip_addr, true).await;
+            sqlx::query(
+                "UPDATE vpn_preferences SET status = 'applied', checked_at = clock_timestamp()
+                 WHERE ipv4 = $1::text::inet AND revision = $2",
+            )
+            .bind(&ip_str)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
+            continue;
+        };
+
+        let target_slot = match allocate_slot(&snapshots, &cc) {
+            Allocation::Reuse(id) | Allocation::ClaimIdle(id) => id,
+            Allocation::AllBusy { .. } => {
+                sqlx::query(
+                    "UPDATE vpn_preferences SET status = 'failed', checked_at = clock_timestamp()
+                     WHERE ipv4 = $1::text::inet AND revision = $2",
+                )
+                .bind(&ip_str)
+                .bind(revision)
+                .execute(&mut *tx)
+                .await?;
+                continue;
+            }
+        };
+
+        let slot_needs_server = snapshots
+            .iter()
+            .find(|s| s.slot_id == target_slot)
+            .is_some_and(|s| {
+                s.state == SlotRunState::Idle || s.country_code.as_deref() != Some(&cc)
+            });
+
+        if slot_needs_server {
+            let server_row = if server_mode == "pinned" {
+                sqlx::query_as::<_, (String, String, i32, String)>(
+                    "SELECT id, host(ip), port, proto FROM vpn_servers
+                     WHERE id = $1 AND country_code = $2 LIMIT 1",
+                )
+                .bind(&pinned_server_id)
+                .bind(&cc)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                sqlx::query_as::<_, (String, String, i32, String)>(
+                    "SELECT id, host(ip), port, proto FROM vpn_servers
+                     WHERE country_code = $1 AND healthy = true
+                     ORDER BY score DESC, ping_ms ASC NULLS LAST, speed_bps DESC LIMIT 1",
+                )
+                .bind(&cc)
+                .fetch_optional(&mut *tx)
+                .await?
+            };
+            let Some((srv_id, srv_ip_str, srv_port, srv_proto)) = server_row else {
+                sqlx::query(
+                    "UPDATE vpn_preferences SET status = 'failed', checked_at = clock_timestamp()
+                     WHERE ipv4 = $1::text::inet AND revision = $2",
+                )
+                .bind(&ip_str)
+                .bind(revision)
+                .execute(&mut *tx)
+                .await?;
+                continue;
+            };
+            let srv_ip: Ipv4Addr = srv_ip_str.parse()?;
+            if let Some(uuid) = uuid_by_slot.get(&target_slot) {
+                client
+                    .set_instance_remote(uuid, srv_ip, srv_port as u16, &srv_proto)
+                    .await?;
+                need_reconfigure = true;
+            }
+            sqlx::query(
+                "UPDATE vpn_slots SET desired_country=$1, desired_server_id=$2, active_server_id=$2,
+                 exit_ip=$3::text::inet, state='connected', last_error=NULL, updated_at=clock_timestamp()
+                 WHERE slot_id=$4",
+            )
+            .bind(&cc)
+            .bind(&srv_id)
+            .bind(&srv_ip_str)
+            .bind(&target_slot)
+            .execute(&mut *tx)
+            .await?;
+            if let Some(snap) = snapshots.iter_mut().find(|s| s.slot_id == target_slot) {
+                snap.country_code = Some(cc.clone());
+                snap.state = SlotRunState::Connected;
+            }
+        }
+
+        // Enforce single-slot exclusivity: remove from old alias before adding to new alias.
+        if let Some(old_slot) = current_slot.as_deref()
+            && old_slot != target_slot
+            && let Some(old_alias) = alias_by_slot.get(old_slot)
+        {
+            client.set_alias(old_alias, ip_addr, false).await?;
+            let remaining = client.list_alias(old_alias).await?;
+            ensure!(
+                !remaining.contains(&ip_addr),
+                "Device still present in previous slot alias"
+            );
+        }
+        let target_alias = &alias_by_slot[&target_slot];
+        let members = client.list_alias(target_alias).await?;
+        if !members.contains(&ip_addr) {
+            client.set_alias(target_alias, ip_addr, true).await?;
+        }
+        active_slots.insert(target_slot.clone());
+        sqlx::query(
+            "UPDATE vpn_preferences SET assigned_slot_id=$1, status='applied', checked_at=clock_timestamp()
+             WHERE ipv4=$2::text::inet AND revision=$3",
+        )
+        .bind(&target_slot)
+        .bind(&ip_str)
+        .bind(revision)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if need_reconfigure {
+        client.reconfigure_openvpn().await?;
+    }
+    for (slot_id, _, _, _, _, state) in slot_rows {
+        if state != "idle" && !active_slots.contains(&slot_id) {
+            sqlx::query(
+                "UPDATE vpn_slots SET desired_country=NULL, desired_server_id=NULL, active_server_id=NULL,
+                 exit_ip=NULL, state='idle', updated_at=clock_timestamp() WHERE slot_id=$1",
+            )
+            .bind(&slot_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn run(pool: PgPool, client: Client, pilot: Option<Ipv4Addr>) {
     loop {
-        if reconcile(&pool, &client, pilot).await.is_err() {
-            eprintln!("VPN reconciliation failed")
+        match reconcile_slots(&pool, &client, pilot).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if reconcile(&pool, &client, pilot).await.is_err() {
+                    eprintln!("VPN reconciliation failed");
+                }
+            }
+            Err(err) => eprintln!("VPN slot reconciliation failed: {err}"),
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
