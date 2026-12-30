@@ -12,6 +12,7 @@ pub struct SlotConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct SlotSnapshot {
     pub slot_id: String,
     pub country_code: Option<String>,
@@ -28,6 +29,7 @@ pub enum SlotRunState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Allocation {
     Reuse(String),
     ClaimIdle(String),
@@ -75,6 +77,7 @@ pub fn parse_slots_json(raw: &str) -> Result<Vec<SlotConfig>> {
 
 /// Reuse an active slot already serving `country`, else claim an idle slot.
 /// Never silently routes a device to a different country when all slots are busy.
+#[allow(dead_code)]
 pub fn allocate_slot(slots: &[SlotSnapshot], country: &str) -> Allocation {
     if let Some(existing) = slots.iter().find(|s| {
         s.country_code.as_deref() == Some(country)

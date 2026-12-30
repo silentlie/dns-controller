@@ -294,7 +294,7 @@ fn Portal() -> impl IntoView {
                   <p role="status">{move || {
                     let v = vpn();
                     let exit = v.as_ref().and_then(|x| x.exit_ip.as_deref()).unwrap_or("—");
-                    match v.and_then(|x| x.status) {
+                    match v.as_ref().and_then(|x| x.status) {
                       Some(ApplyStatus::Applied) => format!("VPN policy verified · Exit IP: {exit}"),
                       Some(ApplyStatus::Pending) => "Waiting for firewall confirmation…".into(),
                       Some(ApplyStatus::Failed) => "Policy unconfirmed. Retrying…".into(),
