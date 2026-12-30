@@ -307,7 +307,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(origin)
         })
         .transpose()?;
-    if let Some(raw_slots) = env::var("VPN_SLOTS_JSON").ok() {
+    if let Ok(raw_slots) = env::var("VPN_SLOTS_JSON") {
         let slots = vpn_slots::parse_slots_json(&raw_slots)?;
         vpn::seed_slots(&pool, &slots).await?;
     }

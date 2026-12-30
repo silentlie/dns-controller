@@ -260,12 +260,14 @@ fn Portal() -> impl IntoView {
                           selected_country.set(cc.clone());
                           selected_server.set(String::new());
                           leptos::task::spawn_local(async move {
-                            if cc.len() == 2 {
-                              if let Ok(resp) = Request::get(&format!("/api/vpn/servers?country={cc}")).send().await {
-                                if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnServer>>().await {
-                                  vpn_servers.set(list);
-                                }
-                              }
+                            if cc.len() != 2 {
+                              return;
+                            }
+                            let Ok(resp) = Request::get(&format!("/api/vpn/servers?country={cc}")).send().await else {
+                              return;
+                            };
+                            if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnServer>>().await {
+                              vpn_servers.set(list);
                             }
                           });
                         }>
@@ -303,17 +305,15 @@ fn Portal() -> impl IntoView {
                     <button class="quiet" disabled=disabled on:click=move |_| {
                       let address = device.get_untracked().map(|d| d.address).unwrap_or_default();
                       leptos::task::spawn_local(async move {
-                        if let Ok(req) = Request::post("/api/vpn/servers/refresh")
+                        let _ = Request::post("/api/vpn/servers/refresh")
                           .header("X-Expected-Address", &address)
                           .send()
-                          .await
-                        {
-                          let _ = req;
-                        }
-                        if let Ok(resp) = Request::get("/api/vpn/countries").send().await {
-                          if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnCountry>>().await {
-                            vpn_countries.set(list);
-                          }
+                          .await;
+                        let Ok(resp) = Request::get("/api/vpn/countries").send().await else {
+                          return;
+                        };
+                        if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnCountry>>().await {
+                          vpn_countries.set(list);
                         }
                       });
                     }>"Refresh servers"</button>
