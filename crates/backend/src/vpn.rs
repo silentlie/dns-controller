@@ -1,13 +1,54 @@
 use super::*;
 use anyhow::{Result, ensure};
-use dns_controller_shared::{VpnChange, VpnState};
+use axum::extract::Query;
+use dns_controller_shared::{
+    VpnChange, VpnCountry, VpnServer, VpnServerMode, VpnSlotState, VpnState,
+};
 use std::net::{IpAddr, Ipv6Addr};
 use std::{collections::HashSet, time::Duration};
 
+fn parse_server_mode(raw: &str) -> VpnServerMode {
+    match raw {
+        "pinned" => VpnServerMode::Pinned,
+        _ => VpnServerMode::Auto,
+    }
+}
+
+fn parse_slot_state(raw: &str) -> VpnSlotState {
+    match raw {
+        "switching" => VpnSlotState::Switching,
+        "connected" => VpnSlotState::Connected,
+        "failed" => VpnSlotState::Failed,
+        _ => VpnSlotState::Idle,
+    }
+}
+
 pub async fn state(pool: &PgPool, ip: &str) -> Result<VpnState, Error> {
-    let row = sqlx::query_as::<_, (bool, String)>(
-        "SELECT enabled, CASE WHEN checked_at IS NULL OR checked_at < now()-interval '1 minute'
-            THEN 'failed' ELSE status END FROM vpn_preferences WHERE ipv4=$1::text::inet",
+    type Row = (
+        bool,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row = sqlx::query_as::<_, Row>(
+        "SELECT p.enabled,
+                CASE WHEN p.checked_at IS NULL OR p.checked_at < now()-interval '1 minute'
+                     THEN 'failed' ELSE p.status END,
+                p.provider,
+                p.country_code,
+                p.server_mode,
+                p.pinned_server_id,
+                p.assigned_slot_id,
+                s.state,
+                host(s.exit_ip)
+         FROM vpn_preferences p
+         LEFT JOIN vpn_slots s ON s.slot_id = p.assigned_slot_id
+         WHERE p.ipv4 = $1::text::inet",
     )
     .bind(ip)
     .fetch_optional(pool)
@@ -17,14 +58,38 @@ pub async fn state(pool: &PgPool, ip: &str) -> Result<VpnState, Error> {
         None => VpnState {
             enabled: false,
             status: None,
+            provider: Some("vpngate".into()),
+            country_code: None,
+            server_mode: Some(VpnServerMode::Auto),
+            pinned_server_id: None,
+            slot_id: None,
+            slot_state: None,
+            exit_ip: None,
         },
-        Some((enabled, status)) => VpnState {
+        Some((
+            enabled,
+            status,
+            provider,
+            country_code,
+            server_mode,
+            pinned_server_id,
+            slot_id,
+            slot_state,
+            exit_ip,
+        )) => VpnState {
             enabled,
             status: Some(match status.as_str() {
                 "applied" => ApplyStatus::Applied,
                 "pending" => ApplyStatus::Pending,
                 _ => ApplyStatus::Failed,
             }),
+            provider: Some(provider),
+            country_code,
+            server_mode: Some(parse_server_mode(&server_mode)),
+            pinned_server_id,
+            slot_id,
+            slot_state: slot_state.as_deref().map(parse_slot_state),
+            exit_ip,
         },
     })
 }
@@ -39,17 +104,260 @@ pub async fn save(
     if !app.vpn_available(&ip) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let provider = change
+        .provider
+        .unwrap_or_else(|| "vpngate".into())
+        .trim()
+        .to_ascii_lowercase();
+    if provider != "vpngate" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let country_code = match change.country_code {
+        Some(raw) => {
+            let code = raw.trim().to_ascii_uppercase();
+            if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(code)
+        }
+        None => None,
+    };
+    let server_mode = match change.server_mode.unwrap_or(VpnServerMode::Auto) {
+        VpnServerMode::Auto => "auto",
+        VpnServerMode::Pinned => "pinned",
+    };
+    let pinned_server_id = if server_mode == "pinned" {
+        change.pinned_server_id
+    } else {
+        None
+    };
     sqlx::query(
-        "INSERT INTO vpn_preferences(ipv4,enabled,checked_at) VALUES ($1::text::inet,$2,now())
-         ON CONFLICT(ipv4) DO UPDATE SET enabled=excluded.enabled,
-           revision=vpn_preferences.revision+1,status='pending',checked_at=now()",
+        "INSERT INTO vpn_preferences(ipv4,enabled,provider,country_code,server_mode,pinned_server_id,checked_at)
+         VALUES ($1::text::inet,$2,$3,$4,$5,$6,now())
+         ON CONFLICT(ipv4) DO UPDATE SET
+           enabled=excluded.enabled,
+           provider=excluded.provider,
+           country_code=COALESCE(excluded.country_code, vpn_preferences.country_code),
+           server_mode=excluded.server_mode,
+           pinned_server_id=excluded.pinned_server_id,
+           revision=vpn_preferences.revision+1,
+           status='pending',
+           checked_at=now()",
     )
     .bind(&ip)
     .bind(change.enabled)
+    .bind(&provider)
+    .bind(&country_code)
+    .bind(server_mode)
+    .bind(&pinned_server_id)
     .execute(&app.pool)
     .await
     .map_err(|_| UNAVAILABLE)?;
     lookup(&app, ip).await
+}
+
+pub async fn list_countries(State(app): State<App>) -> Result<Json<Vec<VpnCountry>>, Error> {
+    if !app.vpn {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let rows = sqlx::query_as::<_, (String, String, i64, Option<String>)>(
+        "SELECT s.country_code,
+                MIN(s.country_name),
+                COUNT(*)::bigint,
+                (SELECT sl.slot_id FROM vpn_slots sl
+                 WHERE sl.desired_country = s.country_code
+                   AND sl.state IN ('connected', 'switching')
+                 LIMIT 1)
+         FROM vpn_servers s
+         WHERE s.healthy = true
+         GROUP BY s.country_code
+         ORDER BY MIN(s.country_name) ASC",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(code, name, server_count, active_slot_id)| VpnCountry {
+                code,
+                name,
+                server_count,
+                active_slot_id,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+pub struct ServerQuery {
+    pub country: String,
+}
+
+pub async fn list_servers(
+    State(app): State<App>,
+    Query(query): Query<ServerQuery>,
+) -> Result<Json<Vec<VpnServer>>, Error> {
+    if !app.vpn {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let code = query.country.trim().to_ascii_uppercase();
+    if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i32,
+        String,
+        i64,
+        Option<i32>,
+        i64,
+        i32,
+        bool,
+    );
+    let rows = sqlx::query_as::<_, Row>(
+        "SELECT id, provider, country_code, country_name, hostname, host(ip), port, proto,
+                score, ping_ms, speed_bps, sessions, healthy
+         FROM vpn_servers
+         WHERE country_code = $1
+         ORDER BY healthy DESC, score DESC, ping_ms ASC NULLS LAST, speed_bps DESC
+         LIMIT 50",
+    )
+    .bind(&code)
+    .fetch_all(&app.pool)
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    provider,
+                    country_code,
+                    country_name,
+                    hostname,
+                    ip,
+                    port,
+                    proto,
+                    score,
+                    ping_ms,
+                    speed_bps,
+                    sessions,
+                    healthy,
+                )| VpnServer {
+                    id,
+                    provider,
+                    country_code,
+                    country_name,
+                    hostname,
+                    ip,
+                    port: port.clamp(0, u16::MAX as i32) as u16,
+                    proto,
+                    score,
+                    ping_ms,
+                    speed_bps,
+                    sessions,
+                    healthy,
+                },
+            )
+            .collect(),
+    ))
+}
+
+pub async fn refresh_servers(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Error> {
+    let ip = write_address(&app, peer, &headers, true)?;
+    if !app.vpn_available(&ip) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(base_url) = app.vpn_feeds_url.as_deref() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| UNAVAILABLE)?;
+    let _ = http.post(format!("{base_url}/refresh")).send().await;
+    sync_catalog(&app.pool, &http, base_url)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn sync_catalog(pool: &PgPool, http: &reqwest::Client, base_url: &str) -> Result<usize> {
+    let csv = http
+        .get(format!("{base_url}/vpngate.csv"))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let records = crate::providers::vpngate::parse_catalog(&csv)?;
+    let count = records.len();
+    for r in records {
+        sqlx::query(
+            "INSERT INTO vpn_servers (
+                id, provider, country_code, country_name, hostname, ip, port, proto,
+                cipher, auth, score, ping_ms, speed_bps, sessions, uptime_ms, healthy, fetched_at
+             ) VALUES ($1,$2,$3,$4,$5,$6::text::inet,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,now())
+             ON CONFLICT (id) DO UPDATE SET
+                country_name=excluded.country_name,
+                hostname=excluded.hostname,
+                cipher=excluded.cipher,
+                auth=excluded.auth,
+                score=excluded.score,
+                ping_ms=excluded.ping_ms,
+                speed_bps=excluded.speed_bps,
+                sessions=excluded.sessions,
+                uptime_ms=excluded.uptime_ms,
+                healthy=true,
+                fetched_at=now()",
+        )
+        .bind(&r.id)
+        .bind(&r.provider)
+        .bind(&r.country_code)
+        .bind(&r.country_name)
+        .bind(&r.hostname)
+        .bind(r.ip.to_string())
+        .bind(r.port as i32)
+        .bind(&r.proto)
+        .bind(&r.cipher)
+        .bind(&r.auth)
+        .bind(r.score)
+        .bind(r.ping_ms)
+        .bind(r.speed_bps)
+        .bind(r.sessions)
+        .bind(r.uptime_ms)
+        .execute(pool)
+        .await?;
+    }
+    Ok(count)
+}
+
+pub async fn seed_slots(pool: &PgPool, slots: &[crate::vpn_slots::SlotConfig]) -> Result<()> {
+    for slot in slots {
+        sqlx::query(
+            "INSERT INTO vpn_slots (slot_id, instance_uuid, alias_name)
+             VALUES ($1, $2::uuid, $3)
+             ON CONFLICT (slot_id) DO UPDATE SET
+               instance_uuid = excluded.instance_uuid,
+               alias_name = excluded.alias_name,
+               updated_at = now()",
+        )
+        .bind(&slot.slot_id)
+        .bind(&slot.instance_uuid)
+        .bind(&slot.alias_name)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 pub struct Client {
@@ -200,6 +508,60 @@ impl Client {
         ensure!(result["status"] == "done", "alias write rejected");
         Ok(())
     }
+
+    #[allow(dead_code)]
+    pub async fn set_instance_remote(
+        &self,
+        instance_uuid: &str,
+        ip: Ipv4Addr,
+        port: u16,
+        proto: &str,
+    ) -> Result<()> {
+        let payload = crate::vpn_slots::build_instance_update(ip, port, proto)?;
+        let result = self
+            .http
+            .post(format!(
+                "{}/api/openvpn/instances/set/{}",
+                self.url, instance_uuid
+            ))
+            .basic_auth(&self.key, Some(&self.secret))
+            .json(&payload)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        ensure!(
+            result["result"] == "saved",
+            "OpenVPN instance update rejected"
+        );
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn reconfigure_openvpn(&self) -> Result<()> {
+        self.http
+            .post(format!("{}/api/openvpn/service/reconfigure", self.url))
+            .basic_auth(&self.key, Some(&self.secret))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn restart_instance(&self, instance_uuid: &str) -> Result<()> {
+        self.http
+            .post(format!(
+                "{}/api/openvpn/service/restart_service/{}",
+                self.url, instance_uuid
+            ))
+            .basic_auth(&self.key, Some(&self.secret))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
 }
 
 fn targets(ip: Ipv4Addr, v6: Option<Ipv6Addr>, enabled: bool) -> Vec<IpAddr> {
@@ -326,6 +688,7 @@ mod tests {
             pilot: None,
             vpn_pilot: Some(Ipv4Addr::new(10, 0, 0, 1)),
             vpn: true,
+            vpn_feeds_url: None,
             dns: None,
             enforcement: false,
             tracking: false,
@@ -354,7 +717,13 @@ mod tests {
                 State(app.clone()),
                 ConnectInfo(peer),
                 headers.clone(),
-                Json(VpnChange { enabled: true })
+                Json(VpnChange {
+                    enabled: true,
+                    provider: None,
+                    country_code: None,
+                    server_mode: None,
+                    pinned_server_id: None,
+                })
             )
             .await
             .unwrap_err(),
@@ -369,7 +738,13 @@ mod tests {
                 State(app),
                 ConnectInfo(peer),
                 headers,
-                Json(VpnChange { enabled: true })
+                Json(VpnChange {
+                    enabled: true,
+                    provider: None,
+                    country_code: None,
+                    server_mode: None,
+                    pinned_server_id: None,
+                })
             )
             .await
             .unwrap_err(),

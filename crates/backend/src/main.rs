@@ -1,6 +1,8 @@
 mod policy;
+mod providers;
 mod technitium;
 mod vpn;
+mod vpn_slots;
 mod worker;
 
 use axum::{
@@ -22,6 +24,7 @@ struct App {
     pool: PgPool,
     vpn: bool,
     vpn_pilot: Option<Ipv4Addr>,
+    vpn_feeds_url: Option<String>,
     tracking: bool,
     hagezi: bool,
     enforcement: bool,
@@ -294,9 +297,24 @@ async fn main() -> anyhow::Result<()> {
         pilot.is_none() || pilot == vpn_pilot,
         "VPN_PILOT_IPV4 conflicts with PILOT_IPV4"
     );
+    let vpn_feeds_url = env::var_os("VPN_FEEDS_URL")
+        .map(|v| -> anyhow::Result<_> {
+            let origin = v
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Invalid VPN_FEEDS_URL"))?;
+            portal_origin(&origin)
+                .map_err(|_| anyhow::anyhow!("VPN_FEEDS_URL must be an exact HTTP(S) origin"))?;
+            Ok(origin)
+        })
+        .transpose()?;
+    if let Some(raw_slots) = env::var("VPN_SLOTS_JSON").ok() {
+        let slots = vpn_slots::parse_slots_json(&raw_slots)?;
+        vpn::seed_slots(&pool, &slots).await?;
+    }
     let app = App {
         vpn: vpn.is_some(),
         vpn_pilot,
+        vpn_feeds_url,
         pilot,
         tracking: hagezi.is_none() && !tracking.is_empty(),
         hagezi: hagezi.is_some(),
@@ -333,6 +351,12 @@ async fn main() -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))
+        .route("/api/vpn/countries", get(vpn::list_countries))
+        .route("/api/vpn/servers", get(vpn::list_servers))
+        .route(
+            "/api/vpn/servers/refresh",
+            axum::routing::post(vpn::refresh_servers),
+        )
         .route("/api/device/vpn", axum::routing::put(vpn::save))
         .route("/api/device", get(read).put(save))
         .layer(SetResponseHeaderLayer::overriding(

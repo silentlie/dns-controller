@@ -48,16 +48,91 @@ pub struct Device {
     pub status: Option<ApplyStatus>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnServerMode {
+    #[default]
+    Auto,
+    Pinned,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnSlotState {
+    #[default]
+    Idle,
+    Switching,
+    Connected,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VpnChange {
     pub enabled: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub server_mode: Option<VpnServerMode>,
+    #[serde(default)]
+    pub pinned_server_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VpnState {
     pub enabled: bool,
     pub status: Option<ApplyStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_mode: Option<VpnServerMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_state: Option<VpnSlotState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VpnCountry {
+    pub code: String,
+    pub name: String,
+    pub server_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VpnServer {
+    pub id: String,
+    pub provider: String,
+    pub country_code: String,
+    pub country_name: String,
+    pub hostname: String,
+    pub ip: String,
+    pub port: u16,
+    pub proto: String,
+    pub score: i64,
+    pub ping_ms: Option<i32>,
+    pub speed_bps: i64,
+    pub sessions: i32,
+    pub healthy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VpnSlotSummary {
+    pub slot_id: String,
+    pub state: VpnSlotState,
+    pub country_code: Option<String>,
+    pub exit_ip: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[cfg(test)]

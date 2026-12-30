@@ -156,7 +156,11 @@ fn Portal() -> impl IntoView {
     };
     let update =
         move |prefs: Option<Preferences>, background| submit(prefs.map(Change::Dns), background);
-    let vpn = move || device.with(|d| d.as_ref().and_then(|d| d.vpn));
+    let vpn = move || device.with(|d| d.as_ref().and_then(|d| d.vpn.clone()));
+    let vpn_countries = RwSignal::new(Vec::<dns_controller_shared::VpnCountry>::new());
+    let vpn_servers = RwSignal::new(Vec::<dns_controller_shared::VpnServer>::new());
+    let selected_country = RwSignal::new(String::new());
+    let selected_server = RwSignal::new(String::new());
     update(None, false);
     let tick = set_interval_with_handle(
         move || seconds.update(|s| *s = (*s - 1).max(0)),
@@ -226,16 +230,107 @@ fn Portal() -> impl IntoView {
                     <button class="switch" role="switch" aria-label="Use VPN"
                       aria-checked=move || vpn().is_some_and(|v|v.enabled).to_string()
                       disabled=disabled on:click=move |_| {
-                        if let Some(v)=vpn(){submit(Some(Change::Vpn(dns_controller_shared::VpnChange{enabled:!v.enabled})),false)}
+                        if let Some(v)=vpn(){
+                          let cc = selected_country.get_untracked();
+                          let sv = selected_server.get_untracked();
+                          submit(Some(Change::Vpn(dns_controller_shared::VpnChange{
+                            enabled: !v.enabled,
+                            provider: Some("vpngate".into()),
+                            country_code: if cc.is_empty() { v.country_code.clone() } else { Some(cc) },
+                            server_mode: Some(if sv.is_empty() { dns_controller_shared::VpnServerMode::Auto } else { dns_controller_shared::VpnServerMode::Pinned }),
+                            pinned_server_id: if sv.is_empty() { None } else { Some(sv) },
+                          })),false);
+                        }
                       }></button>
                   </div>
-                  <p role="status">{move || match vpn().and_then(|v|v.status){
-                    Some(ApplyStatus::Applied)=>"VPN alias membership checked.",
-                    Some(ApplyStatus::Pending)=>"Waiting for firewall confirmation…",
-                    Some(ApplyStatus::Failed)=>"Policy unconfirmed. Retrying…",
-                    None=>"No VPN preference saved.",
+                  <div class="vpn-controls">
+                    <label>"Provider"
+                      <select disabled=true>
+                        <option value="vpngate">"VPN Gate"</option>
+                      </select>
+                    </label>
+                    <label>"Country"
+                      <select disabled=disabled
+                        prop:value=move || {
+                          let cur = selected_country.get();
+                          if cur.is_empty() { vpn().and_then(|v| v.country_code).unwrap_or_default() } else { cur }
+                        }
+                        on:change=move |ev| {
+                          let cc = event_target_value(&ev);
+                          selected_country.set(cc.clone());
+                          selected_server.set(String::new());
+                          leptos::task::spawn_local(async move {
+                            if cc.len() == 2 {
+                              if let Ok(resp) = Request::get(&format!("/api/vpn/servers?country={cc}")).send().await {
+                                if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnServer>>().await {
+                                  vpn_servers.set(list);
+                                }
+                              }
+                            }
+                          });
+                        }>
+                        <option value="">"Select country…"</option>
+                        {move || vpn_countries.get().into_iter().map(|c| {
+                          let label = format!("{} ({})", c.name, c.server_count);
+                          view! { <option value=c.code>{label}</option> }
+                        }).collect_view()}
+                      </select>
+                    </label>
+                    <label>"Server"
+                      <select disabled=disabled
+                        prop:value=move || selected_server.get()
+                        on:change=move |ev| selected_server.set(event_target_value(&ev))>
+                        <option value="">"Automatic (Best)"</option>
+                        {move || vpn_servers.get().into_iter().map(|s| {
+                          let ping = s.ping_ms.map(|p| format!("{p} ms")).unwrap_or_else(|| "?".into());
+                          let label = format!("{}:{} ({}, {})", s.ip, s.port, s.proto.to_uppercase(), ping);
+                          view! { <option value=s.id>{label}</option> }
+                        }).collect_view()}
+                      </select>
+                    </label>
+                  </div>
+                  <p role="status">{move || {
+                    let v = vpn();
+                    let exit = v.as_ref().and_then(|x| x.exit_ip.as_deref()).unwrap_or("—");
+                    match v.and_then(|x| x.status) {
+                      Some(ApplyStatus::Applied) => format!("VPN policy verified · Exit IP: {exit}"),
+                      Some(ApplyStatus::Pending) => "Waiting for firewall confirmation…".into(),
+                      Some(ApplyStatus::Failed) => "Policy unconfirmed. Retrying…".into(),
+                      None => "No VPN preference saved.".into(),
+                    }
                   }}</p>
-                  <p>"The switch sets your preference for new connections. It does not check tunnel health."</p>
+                  <div class="actions">
+                    <button class="quiet" disabled=disabled on:click=move |_| {
+                      let address = device.get_untracked().map(|d| d.address).unwrap_or_default();
+                      leptos::task::spawn_local(async move {
+                        if let Ok(req) = Request::post("/api/vpn/servers/refresh")
+                          .header("X-Expected-Address", &address)
+                          .send()
+                          .await
+                        {
+                          let _ = req;
+                        }
+                        if let Ok(resp) = Request::get("/api/vpn/countries").send().await {
+                          if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnCountry>>().await {
+                            vpn_countries.set(list);
+                          }
+                        }
+                      });
+                    }>"Refresh servers"</button>
+                    <button class="quiet" disabled=disabled on:click=move |_| {
+                      if let Some(v) = vpn() {
+                        let cc = selected_country.get_untracked();
+                        let sv = selected_server.get_untracked();
+                        submit(Some(Change::Vpn(dns_controller_shared::VpnChange{
+                          enabled: true,
+                          provider: Some("vpngate".into()),
+                          country_code: if cc.is_empty() { v.country_code.clone() } else { Some(cc) },
+                          server_mode: Some(if sv.is_empty() { dns_controller_shared::VpnServerMode::Auto } else { dns_controller_shared::VpnServerMode::Pinned }),
+                          pinned_server_id: if sv.is_empty() { None } else { Some(sv) },
+                        })),false);
+                      }
+                    }>"Reconnect"</button>
+                  </div>
                 </section>
               </Show>
               <section><h2>"Categories"</h2>
