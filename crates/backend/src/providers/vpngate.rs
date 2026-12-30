@@ -77,8 +77,10 @@ mod tests {
 
     #[test]
     fn parses_and_ranks_vpngate_rows() {
-        let ovpn_a = STANDARD.encode("proto tcp-client\nremote 203.0.113.1 443\ncipher AES-256-CBC\nauth SHA1\n");
-        let ovpn_b = STANDARD.encode("proto tcp-client\nremote 203.0.113.2 995\ncipher AES-256-GCM\nauth SHA1\n");
+        let ovpn_a = STANDARD
+            .encode("proto tcp-client\nremote 203.0.113.1 443\ncipher AES-256-CBC\nauth SHA1\n");
+        let ovpn_b = STANDARD
+            .encode("proto tcp-client\nremote 203.0.113.2 995\ncipher AES-256-GCM\nauth SHA1\n");
         let csv = format!(
             "*vpn_servers\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64\n\
              low,203.0.113.1,100,40,1000,Viet Nam,VN,5,1000,1,1,2weeks,op,,{ovpn_a}\n\

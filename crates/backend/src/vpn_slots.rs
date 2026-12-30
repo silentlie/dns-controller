@@ -19,6 +19,7 @@ pub struct SlotSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum SlotRunState {
     Idle,
     Switching,
@@ -94,11 +95,7 @@ pub fn allocate_slot(slots: &[SlotSnapshot], country: &str) -> Allocation {
 }
 
 /// Build the minimal OPNsense OpenVPN `instances/set/{uuid}` payload to switch remote server.
-pub fn build_instance_update(
-    ip: Ipv4Addr,
-    port: u16,
-    proto: &str,
-) -> Result<serde_json::Value> {
+pub fn build_instance_update(ip: Ipv4Addr, port: u16, proto: &str) -> Result<serde_json::Value> {
     let opnsense_proto = match proto {
         "tcp" => "tcp4",
         "udp" => "udp4",
@@ -137,7 +134,10 @@ mod tests {
                 state: SlotRunState::Idle,
             },
         ];
-        assert_eq!(allocate_slot(&slots, "VN"), Allocation::Reuse("slot1".into()));
+        assert_eq!(
+            allocate_slot(&slots, "VN"),
+            Allocation::Reuse("slot1".into())
+        );
         assert_eq!(
             allocate_slot(&slots, "JP"),
             Allocation::ClaimIdle("slot2".into())
