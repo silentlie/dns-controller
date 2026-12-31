@@ -353,6 +353,7 @@ async fn main() -> anyhow::Result<()> {
         if let Some(catalog_url) = app.vpn_feeds_url.clone() {
             tokio::spawn(vpn::run_catalog(app.pool.clone(), catalog_url));
         }
+        tokio::spawn(vpn::run_health_probe(app.pool.clone()));
         tokio::spawn(vpn::run(app.pool.clone(), client, vpn_pilot));
     }
     let routes = Router::new()

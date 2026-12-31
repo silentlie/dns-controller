@@ -294,7 +294,14 @@ fn Portal() -> impl IntoView {
                         <option value="">"Automatic (Best)"</option>
                         {move || vpn_servers.get().into_iter().map(|s| {
                           let ping = s.ping_ms.map(|p| format!("{p} ms")).unwrap_or_else(|| "?".into());
-                          let label = format!("{}:{} ({}, {})", s.ip, s.port, s.proto.to_uppercase(), ping);
+                          let status = if s.proto == "udp" {
+                            "UDP"
+                          } else if s.healthy {
+                            "Alive"
+                          } else {
+                            "Offline"
+                          };
+                          let label = format!("{}:{} ({}, {}, {})", s.ip, s.port, s.proto.to_uppercase(), ping, status);
                           view! { <option value=s.id>{label}</option> }
                         }).collect_view()}
                       </select>

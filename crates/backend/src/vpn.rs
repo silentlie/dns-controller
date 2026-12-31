@@ -291,6 +291,8 @@ pub async fn refresh_servers(
 }
 
 pub const DEFAULT_VPNGATE_URL: &str = "https://www.vpngate.net/api/iphone/";
+pub const DEFAULT_MIRROR_URL: &str =
+    "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv";
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn sync_catalog(pool: &PgPool, http: &reqwest::Client, url: &str) -> Result<usize> {
@@ -696,10 +698,60 @@ pub async fn run_catalog(pool: PgPool, url: String) {
     };
     loop {
         match sync_catalog(&pool, &http, &url).await {
-            Ok(n) => eprintln!("VPN catalog refreshed: {n} compatible servers"),
-            Err(err) => eprintln!("VPN catalog refresh failed: {err}"),
+            Ok(n) => eprintln!("VPN catalog refreshed (primary): {n} compatible servers"),
+            Err(err) => eprintln!("VPN catalog refresh failed (primary): {err}"),
+        }
+        if url == DEFAULT_VPNGATE_URL {
+            match sync_catalog(&pool, &http, DEFAULT_MIRROR_URL).await {
+                Ok(n) => eprintln!("VPN catalog refreshed (mirror): {n} compatible servers"),
+                Err(err) => eprintln!("VPN catalog refresh failed (mirror): {err}"),
+            }
         }
         tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+    }
+}
+
+/// Continuously probe TCP VPN relays for port reachability (matching OVPNSpider's Alive check).
+/// UDP relays are left untouched because TCP connect cannot probe them.
+pub async fn run_health_probe(pool: PgPool) {
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    loop {
+        let rows = sqlx::query_as::<_, (String, String, i32)>(
+            "SELECT id, host(ip), port FROM vpn_servers
+             WHERE proto = 'tcp'
+             ORDER BY fetched_at DESC
+             LIMIT 200",
+        )
+        .fetch_all(&pool)
+        .await;
+        if let Ok(servers) = rows {
+            let mut alive = 0usize;
+            let mut total = 0usize;
+            for (id, ip_str, port) in servers {
+                let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                total += 1;
+                let reachable = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::TcpStream::connect((ip, port as u16)),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok());
+                if reachable {
+                    alive += 1;
+                }
+                let _ = sqlx::query("UPDATE vpn_servers SET healthy = $1 WHERE id = $2")
+                    .bind(reachable)
+                    .bind(&id)
+                    .execute(&pool)
+                    .await;
+            }
+            if total > 0 {
+                eprintln!("VPN TCP probe complete: {alive}/{total} alive");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5 * 60)).await;
     }
 }
 
