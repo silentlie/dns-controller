@@ -161,6 +161,15 @@ fn Portal() -> impl IntoView {
     let vpn_servers = RwSignal::new(Vec::<dns_controller_shared::VpnServer>::new());
     let selected_country = RwSignal::new(String::new());
     let selected_server = RwSignal::new(String::new());
+    // Auto-load cached VPN countries on initial page load so the dropdown is ready immediately.
+    leptos::task::spawn_local(async move {
+        let Ok(resp) = Request::get("/api/vpn/countries").send().await else {
+            return;
+        };
+        if let Ok(list) = resp.json::<Vec<dns_controller_shared::VpnCountry>>().await {
+            vpn_countries.set(list);
+        }
+    });
     update(None, false);
     let tick = set_interval_with_handle(
         move || seconds.update(|s| *s = (*s - 1).max(0)),
@@ -244,13 +253,13 @@ fn Portal() -> impl IntoView {
                       }></button>
                   </div>
                   <div class="vpn-controls">
-                    <label>"Provider"
-                      <select disabled=true>
+                    <label for="vpn-provider">"Provider"
+                      <select id="vpn-provider" name="vpn_provider" disabled=true>
                         <option value="vpngate">"VPN Gate"</option>
                       </select>
                     </label>
-                    <label>"Country"
-                      <select disabled=disabled
+                    <label for="vpn-country">"Country"
+                      <select id="vpn-country" name="vpn_country" disabled=disabled
                         prop:value=move || {
                           let cur = selected_country.get();
                           if cur.is_empty() { vpn().and_then(|v| v.country_code).unwrap_or_default() } else { cur }
@@ -278,8 +287,8 @@ fn Portal() -> impl IntoView {
                         }).collect_view()}
                       </select>
                     </label>
-                    <label>"Server"
-                      <select disabled=disabled
+                    <label for="vpn-server">"Server"
+                      <select id="vpn-server" name="vpn_server" disabled=disabled
                         prop:value=move || selected_server.get()
                         on:change=move |ev| selected_server.set(event_target_value(&ev))>
                         <option value="">"Automatic (Best)"</option>
