@@ -47,6 +47,9 @@ header .quiet{border:1px solid var(--line)}
 label{display:block;font-weight:600;margin-top:1rem}
 select{display:block;width:100%;margin-top:.35rem;border:1px solid var(--muted);border-radius:.65rem;padding:.6rem .75rem;background:var(--bg);color:inherit;font:1rem/1.4 system-ui;min-height:44px}
 .vpn-controls{display:grid;gap:.4rem;margin-bottom:.9rem}
+.tabs{display:flex;gap:.5rem;margin-bottom:1.1rem;border-bottom:1px solid var(--line);padding-bottom:.5rem}
+.tab{background:transparent;color:var(--muted);border:1px solid transparent;padding:.55rem 1rem;border-radius:.65rem}
+.tab[aria-current=page]{background:var(--tint);color:var(--accent);border-color:var(--line)}
 textarea{display:block;resize:vertical;width:100%;margin-top:.35rem;border:1px solid var(--muted);border-radius:.65rem;padding:.65rem .85rem;background:var(--bg);color:inherit;font:1rem/1.4 monospace}
 textarea::placeholder{color:var(--muted);opacity:1}
 .feedback:not(:empty){margin-top:1rem;color:var(--warn-ink);background:var(--warning);padding:.75rem;border-radius:.65rem}
