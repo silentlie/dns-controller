@@ -105,11 +105,12 @@ pub fn parse_ovpn_endpoint(profile: &str) -> Result<Endpoint> {
 }
 
 /// Filter compatibility against the pre-configured OPNsense 25.7 OpenVPN slot instances.
+/// Live VPN Gate profiles advertise `AES-128-CBC` even though SoftEther negotiates `AES-256-CBC`.
 pub fn is_slot_compatible(endpoint: &Endpoint) -> bool {
     let cipher_ok = endpoint.cipher.as_deref().is_none_or(|c| {
         matches!(
             c,
-            "AES-256-CBC" | "AES-128-GCM" | "AES-256-GCM" | "CHACHA20-POLY1305"
+            "AES-128-CBC" | "AES-256-CBC" | "AES-128-GCM" | "AES-256-GCM" | "CHACHA20-POLY1305"
         )
     });
     let auth_ok = endpoint.auth.as_deref().is_none_or(|a| a == "SHA1");
