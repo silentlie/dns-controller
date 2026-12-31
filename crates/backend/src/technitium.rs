@@ -72,10 +72,15 @@ impl Client {
                     !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
                     "Expected nonempty Technitium token without whitespace"
                 );
-                let http = reqwest::Client::builder()
+                let mut http_builder = reqwest::Client::builder()
                     .timeout(Duration::from_secs(5))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()?;
+                    .redirect(reqwest::redirect::Policy::none());
+                if let Ok(ca_path) = env::var("HOME_CA_FILE") {
+                    let pem = std::fs::read(&ca_path)?;
+                    let cert = reqwest::Certificate::from_pem(&pem)?;
+                    http_builder = http_builder.add_root_certificate(cert);
+                }
+                let http = http_builder.build()?;
                 Ok(Some(Self {
                     http,
                     endpoint,

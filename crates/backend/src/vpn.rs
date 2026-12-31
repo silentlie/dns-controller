@@ -299,11 +299,36 @@ pub async fn sync_catalog(pool: &PgPool, http: &reqwest::Client, url: &str) -> R
     } else {
         format!("{url}/vpngate.csv")
     };
-    let response = http.get(&fetch_url).send().await?.error_for_status()?;
-    if let Some(len) = response.content_length() {
-        ensure!(len <= MAX_CATALOG_BYTES as u64, "VPN catalog too large");
-    }
-    let body = response.bytes().await?;
+    let body = if fetch_url.starts_with("https://") {
+        // Use system OpenSSL-backed curl because www.vpngate.net only negotiates
+        // TLS 1.2 CBC (ECDHE-RSA-AES256-SHA384), which rustls intentionally omits.
+        let output = tokio::process::Command::new("curl")
+            .args([
+                "-fsS",
+                "--max-time",
+                "20",
+                "--max-filesize",
+                "8388608",
+                "--user-agent",
+                "internet-controller/1.0",
+                &fetch_url,
+            ])
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "curl failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        output.stdout
+    } else {
+        let response = http.get(&fetch_url).send().await?.error_for_status()?;
+        if let Some(len) = response.content_length() {
+            ensure!(len <= MAX_CATALOG_BYTES as u64, "VPN catalog too large");
+        }
+        response.bytes().await?.to_vec()
+    };
     ensure!(body.len() <= MAX_CATALOG_BYTES, "VPN catalog too large");
     let csv = std::str::from_utf8(&body)?;
     let records = crate::providers::vpngate::parse_catalog(csv)?;
@@ -437,10 +462,15 @@ impl Client {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "Invalid VPN configuration"
         );
-        let http = reqwest::Client::builder()
+        let mut http_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?;
+            .timeout(Duration::from_secs(5));
+        if let Ok(ca_path) = env::var("HOME_CA_FILE") {
+            let pem = std::fs::read(&ca_path)?;
+            let cert = reqwest::Certificate::from_pem(&pem)?;
+            http_builder = http_builder.add_root_certificate(cert);
+        }
+        let http = http_builder.build()?;
         let pilot_v6 = env::var_os("VPN_PILOT_IPV6")
             .map(|ip| ip.to_string_lossy().parse::<Ipv6Addr>())
             .transpose()?;
