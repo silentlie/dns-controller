@@ -610,6 +610,36 @@ impl Client {
             .error_for_status()?;
         Ok(())
     }
+
+    pub async fn search_sessions(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, Option<String>)>> {
+        let body = self
+            .http
+            .get(format!("{}/api/openvpn/service/searchSessions", self.url))
+            .basic_auth(&self.key, Some(&self.secret))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        let mut sessions = std::collections::HashMap::new();
+        if let Some(rows) = body["rows"].as_array() {
+            for row in rows {
+                let Some(id) = row["id"].as_str() else {
+                    continue;
+                };
+                let status = row["status"].as_str().unwrap_or("unknown").to_string();
+                let real_ip = row["real_address"]
+                    .as_str()
+                    .and_then(|s| s.split(':').next())
+                    .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+                    .map(String::from);
+                sessions.insert(id.to_string(), (status, real_ip));
+            }
+        }
+        Ok(sessions)
+    }
 }
 
 fn targets(ip: Ipv4Addr, v6: Option<Ipv6Addr>, enabled: bool) -> Vec<IpAddr> {
@@ -823,7 +853,7 @@ async fn reconcile_slots(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut need_reconfigure = false;
+    let sessions = client.search_sessions().await.ok();
     let mut active_slots = HashSet::<String>::new();
 
     for (ip_str, enabled, revision, country_code, server_mode, pinned_server_id, current_slot) in
@@ -831,26 +861,50 @@ async fn reconcile_slots(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>
     {
         let ip_addr = IpAddr::V4(ip_str.parse()?);
         if !enabled {
-            if let Some(old_slot) = current_slot.as_deref()
-                && let Some(old_alias) = alias_by_slot.get(old_slot)
-            {
-                let _ = client.set_alias(old_alias, ip_addr, false).await;
+            // Confirm device is absent from EVERY slot alias before marking applied.
+            let mut all_removed = true;
+            for alias in alias_by_slot.values() {
+                match client.list_alias(alias).await {
+                    Ok(members) if members.contains(&ip_addr) => {
+                        if client.set_alias(alias, ip_addr, false).await.is_err() {
+                            all_removed = false;
+                            continue;
+                        }
+                        match client.list_alias(alias).await {
+                            Ok(after) if !after.contains(&ip_addr) => {}
+                            _ => all_removed = false,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => all_removed = false,
+                }
             }
-            sqlx::query(
-                "UPDATE vpn_preferences SET assigned_slot_id = NULL, status = 'applied', checked_at = clock_timestamp()
-                 WHERE ipv4 = $1::text::inet AND revision = $2",
-            )
-            .bind(&ip_str)
-            .bind(revision)
-            .execute(&mut *tx)
-            .await?;
+            if all_removed {
+                sqlx::query(
+                    "UPDATE vpn_preferences SET assigned_slot_id = NULL, status = 'applied', checked_at = clock_timestamp()
+                     WHERE ipv4 = $1::text::inet AND revision = $2",
+                )
+                .bind(&ip_str)
+                .bind(revision)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                // Keep assigned_slot_id intact so the next pass retries removal.
+                sqlx::query(
+                    "UPDATE vpn_preferences SET status = 'failed', checked_at = clock_timestamp()
+                     WHERE ipv4 = $1::text::inet AND revision = $2",
+                )
+                .bind(&ip_str)
+                .bind(revision)
+                .execute(&mut *tx)
+                .await?;
+            }
             continue;
         }
         let Some(cc) = country_code else {
-            // Legacy toggle-only device without a selected country: keep on default alias.
-            let _ = client.set(ip_addr, true).await;
+            // Require an explicit country in slot mode so no device leaks untracked into VPN_CLIENTS.
             sqlx::query(
-                "UPDATE vpn_preferences SET status = 'applied', checked_at = clock_timestamp()
+                "UPDATE vpn_preferences SET status = 'failed', checked_at = clock_timestamp()
                  WHERE ipv4 = $1::text::inet AND revision = $2",
             )
             .bind(&ip_str)
@@ -918,57 +972,93 @@ async fn reconcile_slots(pool: &PgPool, client: &Client, pilot: Option<Ipv4Addr>
                 client
                     .set_instance_remote(uuid, srv_ip, srv_port as u16, &srv_proto)
                     .await?;
-                need_reconfigure = true;
+                client.reconfigure_openvpn().await?;
             }
+            // Mark switching until OPNsense searchSessions actually confirms 'connected'.
             sqlx::query(
-                "UPDATE vpn_slots SET desired_country=$1, desired_server_id=$2, active_server_id=$2,
-                 exit_ip=$3::text::inet, state='connected', last_error=NULL, updated_at=clock_timestamp()
-                 WHERE slot_id=$4",
+                "UPDATE vpn_slots SET desired_country=$1, desired_server_id=$2, active_server_id=NULL,
+                 exit_ip=NULL, state='switching', last_error=NULL, updated_at=clock_timestamp()
+                 WHERE slot_id=$3",
             )
             .bind(&cc)
             .bind(&srv_id)
-            .bind(&srv_ip_str)
             .bind(&target_slot)
             .execute(&mut *tx)
             .await?;
             if let Some(snap) = snapshots.iter_mut().find(|s| s.slot_id == target_slot) {
                 snap.country_code = Some(cc.clone());
-                snap.state = SlotRunState::Connected;
+                snap.state = SlotRunState::Switching;
             }
         }
 
-        // Enforce single-slot exclusivity: remove from old alias before adding to new alias.
-        if let Some(old_slot) = current_slot.as_deref()
-            && old_slot != target_slot
-            && let Some(old_alias) = alias_by_slot.get(old_slot)
-        {
-            client.set_alias(old_alias, ip_addr, false).await?;
-            let remaining = client.list_alias(old_alias).await?;
-            ensure!(
-                !remaining.contains(&ip_addr),
-                "Device still present in previous slot alias"
-            );
-        }
-        let target_alias = &alias_by_slot[&target_slot];
-        let members = client.list_alias(target_alias).await?;
-        if !members.contains(&ip_addr) {
-            client.set_alias(target_alias, ip_addr, true).await?;
-        }
+        // Verify real OpenVPN session state from OPNsense before reporting connected.
+        let slot_connected = uuid_by_slot.get(&target_slot).is_some_and(|uuid| {
+            sessions
+                .as_ref()
+                .and_then(|map| map.get(uuid))
+                .is_some_and(|(st, _)| st == "connected")
+        });
+        let real_exit_ip = uuid_by_slot.get(&target_slot).and_then(|uuid| {
+            sessions
+                .as_ref()
+                .and_then(|map| map.get(uuid))
+                .and_then(|(_, ip)| ip.clone())
+        });
+
         active_slots.insert(target_slot.clone());
-        sqlx::query(
-            "UPDATE vpn_preferences SET assigned_slot_id=$1, status='applied', checked_at=clock_timestamp()
-             WHERE ipv4=$2::text::inet AND revision=$3",
-        )
-        .bind(&target_slot)
-        .bind(&ip_str)
-        .bind(revision)
-        .execute(&mut *tx)
-        .await?;
+        if slot_connected && !slot_needs_server {
+            sqlx::query(
+                "UPDATE vpn_slots SET state='connected', active_server_id=desired_server_id,
+                 exit_ip=$1::text::inet, last_error=NULL, updated_at=clock_timestamp()
+                 WHERE slot_id=$2",
+            )
+            .bind(&real_exit_ip)
+            .bind(&target_slot)
+            .execute(&mut *tx)
+            .await?;
+            // Enforce single-slot exclusivity: remove from old alias before adding to new alias.
+            if let Some(old_slot) = current_slot.as_deref()
+                && old_slot != target_slot
+                && let Some(old_alias) = alias_by_slot.get(old_slot)
+            {
+                client.set_alias(old_alias, ip_addr, false).await?;
+                let remaining = client.list_alias(old_alias).await?;
+                ensure!(
+                    !remaining.contains(&ip_addr),
+                    "Device still present in previous slot alias"
+                );
+            }
+            let target_alias = &alias_by_slot[&target_slot];
+            let members = client.list_alias(target_alias).await?;
+            if !members.contains(&ip_addr) {
+                client.set_alias(target_alias, ip_addr, true).await?;
+            }
+            let after = client.list_alias(target_alias).await?;
+            let confirmed = after.contains(&ip_addr);
+            sqlx::query(
+                "UPDATE vpn_preferences SET assigned_slot_id=$1, status=$2, checked_at=clock_timestamp()
+                 WHERE ipv4=$3::text::inet AND revision=$4",
+            )
+            .bind(&target_slot)
+            .bind(if confirmed { "applied" } else { "failed" })
+            .bind(&ip_str)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            // Do not falsely report applied or reroute into an unconfirmed tunnel.
+            sqlx::query(
+                "UPDATE vpn_preferences SET assigned_slot_id=$1, status='pending', checked_at=clock_timestamp()
+                 WHERE ipv4=$2::text::inet AND revision=$3",
+            )
+            .bind(&target_slot)
+            .bind(&ip_str)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
 
-    if need_reconfigure {
-        client.reconfigure_openvpn().await?;
-    }
     for (slot_id, _, _, _, _, state) in slot_rows {
         if state != "idle" && !active_slots.contains(&slot_id) {
             sqlx::query(
