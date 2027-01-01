@@ -44,6 +44,7 @@ def check_cache(page):
       return (await cache.keys()).map(r => new URL(r.url).pathname);
     }""")
     assert {"/pwa/offline.html", "/pwa/globe.svg", "/pwa/public-sans.woff2"} <= set(paths)
+    assert {f"/pwa/obsidian-{size}.png" for size in (180, 192, 512)} <= set(paths)
     assert any(p.endswith(".wasm") for p in paths)
     assert all(p.startswith("/pwa/") or p.endswith((".wasm", ".js", ".css")) for p in paths)
     assert not any(p.startswith(("/api/", "/health/")) for p in paths)
@@ -61,6 +62,7 @@ def check_categories(page):
     switches = {key: page.get_by_role("switch", name=name, exact=True)
                 for name, key in CATEGORIES.items()}
     expect(page.get_by_role("switch")).to_have_count(4)
+    expect(page.locator('.categories .row svg.icon[aria-hidden="true"]')).to_have_count(4)
     # WebDriver previously enabled Pro and saved a custom domain.
     selected = {key: key == "block_ads" for key in switches}
     original = page.get_by_label("Block", exact=True).input_value()

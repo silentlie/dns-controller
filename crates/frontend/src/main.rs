@@ -1,3 +1,5 @@
+mod icons;
+
 use dns_controller_shared::{ApplyStatus, Device, Preferences};
 use gloo_net::http::Request;
 use leptos::prelude::*;
@@ -266,12 +268,12 @@ fn Portal() -> impl IntoView {
     view! {
       <div class="page" class:dark=move || dark.get()>
         <main class:with-nav=move || vpn().is_some()>
-          <header><strong><svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6Z M8 12l3 3 5-6"/></svg>"DNS Controller"</strong>
+          <header><strong>{icons::shield_check()}"DNS Controller"</strong>
             <div class="title">"This device "<code>{move || device.get().map(|d|d.address).unwrap_or_default()}</code></div>
             <button class="quiet" on:click=move |_|{
                 dark.update(|v|*v = !*v);
                 if let Ok(Some(s))=window().local_storage(){let _=s.set_item("theme",if dark.get_untracked(){"dark"}else{"light"});}
-            }>{move || if dark.get(){"Light mode"}else{"Dark mode"}}</button>
+            }>{move || if dark.get() {icons::sun().into_any()} else {icons::moon().into_any()}}{move || if dark.get(){"Light mode"}else{"Dark mode"}}</button>
           </header>
           <Show when=move || vpn().is_some()>
             <nav class="tabs" aria-label="Sections">
@@ -279,12 +281,12 @@ fn Portal() -> impl IntoView {
                 on:click=move |_| {
                   page.set(Page::Dns);
                   let _ = window().location().set_hash("#/dns");
-                }>"DNS Filtering"</button>
+                }>{icons::list_filter()}"DNS Filtering"</button>
               <button class="tab" aria-current=move || (page.get() == Page::Vpn).then_some("page")
                 on:click=move |_| {
                   page.set(Page::Vpn);
                   let _ = window().location().set_hash("#/vpn");
-                }>"VPN Routing"</button>
+                }>{icons::globe_lock()}"VPN Routing"</button>
             </nav>
           </Show>
           <aside class:warning=move || !error.get().is_empty() || if on_vpn() {
@@ -317,12 +319,12 @@ fn Portal() -> impl IntoView {
                 _=>"Waiting for DNS confirmation…"
               }
             }}</span>
-            <button class="quiet" disabled=move || busy.get() on:click=move |_|update(None,false)>"Refresh"</button>
+            <button class="quiet" disabled=move || busy.get() on:click=move |_|update(None,false)>{icons::refresh_cw()}"Refresh"</button>
           </aside>
           <Show when=on_vpn>
             <div class="grid">
               <section>
-                <div class="row"><h2>"Connection"</h2>
+                <div class="row"><h2>{icons::plug()}"Connection"</h2>
                   <button class="switch" role="switch" aria-label="Use VPN"
                     aria-checked=move || vpn().is_some_and(|v|v.enabled).to_string()
                     disabled=disabled on:click=move |_| {
@@ -364,7 +366,7 @@ fn Portal() -> impl IntoView {
                         vpn_countries.set(list);
                       }
                     });
-                  }>"Refresh servers"</button>
+                  }>{icons::refresh_cw()}"Refresh servers"</button>
                   <button class="quiet" disabled=disabled on:click=move |_| {
                     if let Some(v) = vpn() {
                       let cc = selected_country.get_untracked();
@@ -381,7 +383,7 @@ fn Portal() -> impl IntoView {
                 </div>
               </section>
               <section>
-                <h2>"Exit location"</h2>
+                <h2>{icons::map_pin()}"Exit location"</h2>
                 <div class="vpn-controls">
                   <label for="vpn-provider">"Provider"
                     <select id="vpn-provider" name="vpn_provider" disabled=true>
@@ -445,19 +447,19 @@ fn Portal() -> impl IntoView {
             <div>
               <section class="categories"><h2>"Protection categories"</h2>
                 <Show when=hagezi>
-                  <div class="row"><div><b>"Ads & Trackers"</b><p>"HaGeZi Pro blocks ads, analytics and tracking domains."</p></div>
+                  <div class="row">{icons::ban()}<div><b>"Ads & Trackers"</b><p>"HaGeZi Pro blocks ads, analytics and tracking domains."</p></div>
                     <button class="switch" role="switch" aria-label="Ads & Trackers" aria-checked=move ||prefs().block_ads.to_string()
                       disabled=disabled on:click=move |_|update(Some(Preferences{block_ads:!prefs().block_ads,..prefs()}),false)></button>
                   </div>
-                  <div class="row"><div><b>"Malware & Phishing"</b><p>"Block known threats with HaGeZi’s threat intelligence feeds."</p></div>
+                  <div class="row">{icons::shield_alert()}<div><b>"Malware & Phishing"</b><p>"Block known threats with HaGeZi’s threat intelligence feeds."</p></div>
                     <button class="switch" role="switch" aria-label="Malware & Phishing" aria-checked=move ||prefs().block_malware.to_string()
                       disabled=disabled on:click=move |_|update(Some(Preferences{block_malware:!prefs().block_malware,..prefs()}),false)></button>
                   </div>
-                  <div class="row"><div><b>"Adult Content"</b><p>"Block adult sites on HaGeZi’s NSFW list."</p></div>
+                  <div class="row">{icons::eye_off()}<div><b>"Adult Content"</b><p>"Block adult sites on HaGeZi’s NSFW list."</p></div>
                     <button class="switch" role="switch" aria-label="Adult Content" aria-checked=move ||prefs().block_adult.to_string()
                       disabled=disabled on:click=move |_|update(Some(Preferences{block_adult:!prefs().block_adult,..prefs()}),false)></button>
                   </div>
-                  <div class="row"><div><b>"Gambling"</b><p>"Block betting sites and online casinos on HaGeZi’s list."</p></div>
+                  <div class="row">{icons::dice_5()}<div><b>"Gambling"</b><p>"Block betting sites and online casinos on HaGeZi’s list."</p></div>
                     <button class="switch" role="switch" aria-label="Gambling" aria-checked=move ||prefs().block_gambling.to_string()
                       disabled=disabled on:click=move |_|update(Some(Preferences{block_gambling:!prefs().block_gambling,..prefs()}),false)></button>
                   </div>
@@ -469,11 +471,11 @@ fn Portal() -> impl IntoView {
                       <p>"HaGeZi lists are unavailable. Saving changes will clear your malware, adult content and gambling selections."</p>
                     })
                   }}
-                <div class="row"><div><b>"Advertising"</b><p>"Block configured ad domains."</p></div>
+                <div class="row">{icons::ban()}<div><b>"Advertising"</b><p>"Block configured ad domains."</p></div>
                   <button class="switch" role="switch" aria-label="Ad blocking" aria-checked=move ||prefs().block_ads.to_string()
                     disabled=disabled on:click=move |_|update(Some(Preferences{block_ads:!prefs().block_ads,..prefs()}),false)></button>
                 </div>
-                <div class="row"><div><b>"Tracking"</b><p>{move ||if tracking(){"Block analytics and trackers."}else if saved().block_tracking{"Tracking list removed. Saving any change will clear this selection."}else{"No tracking list configured."}}</p></div>
+                <div class="row">{icons::radar()}<div><b>"Tracking"</b><p>{move ||if tracking(){"Block analytics and trackers."}else if saved().block_tracking{"Tracking list removed. Saving any change will clear this selection."}else{"No tracking list configured."}}</p></div>
                   <button class="switch" role="switch" aria-label="Tracking" aria-checked=move ||prefs().block_tracking.to_string()
                     disabled=move || disabled()||!tracking() on:click=move |_|update(Some(Preferences{block_tracking:!prefs().block_tracking,..prefs()}),false)></button>
                 </div>
@@ -481,7 +483,7 @@ fn Portal() -> impl IntoView {
               </section>
             </div>
             <div>
-              <section><h2>"Temporary pause"</h2>
+              <section><h2>{icons::circle_pause()}"Temporary pause"</h2>
                 <p>"Pause optional filters. Network protections stay on."</p>
                 {move || if seconds.get()>0 {
                   view!{<div class="actions"><code>{move ||format!("{:02}:{:02}",seconds.get()/60,seconds.get()%60)}</code>
@@ -492,7 +494,7 @@ fn Portal() -> impl IntoView {
                 }}
               </section>
             </div>
-            <section><h2>"Domain rules"</h2><p>"One domain per line. Allow removes matching optional entries, never network rules."</p>
+            <section><h2>{icons::list_checks()}"Domain rules"</h2><p>"One domain per line. Allow removes matching optional entries, never network rules."</p>
               <label>"Allow"<textarea rows="4" placeholder="news.example.org" spellcheck="false" autocapitalize="none" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
                 prop:value=move ||allow.get() on:input=move |ev|{allow.set(event_target_value(&ev));dirty.set(true);}></textarea></label>
               <label>"Block"<textarea rows="4" placeholder="ads.example.org" spellcheck="false" autocapitalize="none" autocomplete="off" disabled=move ||busy.get()||device.get().is_none()
