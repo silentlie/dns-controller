@@ -2,7 +2,7 @@
 set -eu
 template=$(pwd)/sw.template.js
 cd "${1:-dist}"
-set -- pwa/icon-180.png pwa/icon-192.png pwa/icon-512.png pwa/manifest.webmanifest pwa/offline.html ./*.css ./*.js ./*.wasm
+set -- pwa/globe.svg pwa/public-sans.woff2 pwa/icon-180.png pwa/icon-192.png pwa/icon-512.png pwa/manifest.webmanifest pwa/offline.html ./*.css ./*.js ./*.wasm
 assets=''
 for file do
     [ "$file" != ./sw.js ] || continue

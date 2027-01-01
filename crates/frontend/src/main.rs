@@ -93,7 +93,7 @@ fn Portal() -> impl IntoView {
             .flatten()
             .and_then(|s| s.get_item("theme").ok().flatten())
             .as_deref()
-            == Some("dark"),
+            != Some("light"),
     );
     let page = RwSignal::new(
         if window().location().hash().ok().as_deref() == Some("#/vpn") {
@@ -170,6 +170,52 @@ fn Portal() -> impl IntoView {
     let update =
         move |prefs: Option<Preferences>, background| submit(prefs.map(Change::Dns), background);
     let vpn = move || device.with(|d| d.as_ref().and_then(|d| d.vpn.clone()));
+    let on_vpn = move || page.get() == Page::Vpn && vpn().is_some();
+    let headline = move || {
+        use dns_controller_shared::VpnSlotState;
+        if !error.get().is_empty() {
+            return "Check settings";
+        }
+        let Some(d) = device.get() else {
+            return "Loading settings";
+        };
+        if let Some(v) = d.vpn.filter(|_| on_vpn()) {
+            return match (v.status, v.enabled, v.slot_state) {
+                (Some(ApplyStatus::Failed), _, _) => "Policy unconfirmed",
+                (Some(ApplyStatus::Pending), _, _) => "Updating VPN",
+                (_, false, _) => "VPN off",
+                (_, true, Some(VpnSlotState::Failed)) => "Tunnel failed",
+                (_, true, Some(VpnSlotState::Switching)) => "Switching server",
+                (Some(ApplyStatus::Applied), true, Some(VpnSlotState::Connected)) => {
+                    "VPN connected"
+                }
+                _ => "VPN requested",
+            };
+        }
+        if !d.enforcement {
+            return "Preview mode";
+        }
+        match d.status {
+            Some(ApplyStatus::Failed) => "Update unverified",
+            Some(ApplyStatus::Pending) => "Updating filters",
+            None => "No filters saved",
+            Some(ApplyStatus::Applied) if seconds.get() > 0 => "Filtering paused",
+            Some(ApplyStatus::Applied) => {
+                let p = prefs();
+                if p.block_ads
+                    || p.block_tracking
+                    || p.block_malware
+                    || p.block_adult
+                    || p.block_gambling
+                    || !p.block.is_empty()
+                {
+                    "Filtering active"
+                } else {
+                    "Optional filters off"
+                }
+            }
+        }
+    };
     let vpn_countries = RwSignal::new(Vec::<dns_controller_shared::VpnCountry>::new());
     let vpn_servers = RwSignal::new(Vec::<dns_controller_shared::VpnServer>::new());
     let selected_country = RwSignal::new(String::new());
@@ -219,15 +265,14 @@ fn Portal() -> impl IntoView {
     };
     view! {
       <div class="page" class:dark=move || dark.get()>
-        <main>
-          <header><strong><i></i>"DNS Controller"</strong>
+        <main class:with-nav=move || vpn().is_some()>
+          <header><strong><svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6Z M8 12l3 3 5-6"/></svg>"DNS Controller"</strong>
+            <div class="title">"This device "<code>{move || device.get().map(|d|d.address).unwrap_or_default()}</code></div>
             <button class="quiet" on:click=move |_|{
                 dark.update(|v|*v = !*v);
                 if let Ok(Some(s))=window().local_storage(){let _=s.set_item("theme",if dark.get_untracked(){"dark"}else{"light"});}
             }>{move || if dark.get(){"Light mode"}else{"Dark mode"}}</button>
           </header>
-          <div class="title"><div><small>"THIS DEVICE"</small><h1>{move || if page.get() == Page::Vpn {"VPN routing"} else {"DNS filtering"}}</h1></div>
-          <code>{move || device.get().map(|d|d.address).unwrap_or_default()}</code></div>
           <Show when=move || vpn().is_some()>
             <nav class="tabs" aria-label="Sections">
               <button class="tab" aria-current=move || (page.get() == Page::Dns).then_some("page")
@@ -242,11 +287,27 @@ fn Portal() -> impl IntoView {
                 }>"VPN Routing"</button>
             </nav>
           </Show>
-          <aside class:warning=move || !error.get().is_empty() || device.get().is_some_and(|d|d.status==Some(ApplyStatus::Failed))>
+          <aside class:warning=move || !error.get().is_empty() || if on_vpn() {
+              vpn().is_some_and(|v| v.status == Some(ApplyStatus::Failed) ||
+                  (v.enabled && v.slot_state == Some(dns_controller_shared::VpnSlotState::Failed)))
+          } else { device.get().is_some_and(|d|d.status==Some(ApplyStatus::Failed)) }>
+            <h1>{move || if on_vpn() {"VPN routing"} else {"DNS filtering"}}</h1>
+            <div class="headline">{headline}</div>
+            <Show when=move || !on_vpn() && (seconds.get() > 0)>
+              <time>{move ||format!("{:02}:{:02} remaining",seconds.get()/60,seconds.get()%60)}</time>
+            </Show>
             <span role="status">{move || {
               if !error.get().is_empty(){return error.get();}
               if busy.get(){return "Syncing settings…";}
-              if dirty.get(){return "Unsaved domain changes";}
+              if dirty.get(){return "Unsaved domain changes. Save or discard them in DNS filtering.";}
+              if on_vpn() {
+                return match vpn().and_then(|v|v.status) {
+                    Some(ApplyStatus::Applied) => "VPN policy verified",
+                    Some(ApplyStatus::Pending) => "Waiting for firewall confirmation…",
+                    Some(ApplyStatus::Failed) => "Policy unconfirmed. Retrying…",
+                    None => "No VPN preference saved.",
+                };
+              }
               match device.get(){
                 Some(d) if d.status.is_none() && !d.enforcement=>"No preference saved yet. Preview only. Changes will not affect DNS.",
                 Some(d) if d.status.is_none()=>"No preference saved yet.",
@@ -258,7 +319,7 @@ fn Portal() -> impl IntoView {
             }}</span>
             <button class="quiet" disabled=move || busy.get() on:click=move |_|update(None,false)>"Refresh"</button>
           </aside>
-          <Show when=move || page.get() == Page::Vpn && vpn().is_some()>
+          <Show when=on_vpn>
             <div class="grid">
               <section>
                 <div class="row"><h2>"Connection"</h2>
@@ -282,7 +343,7 @@ fn Portal() -> impl IntoView {
                   let v = vpn();
                   let exit = v.as_ref().and_then(|x| x.exit_ip.as_deref()).unwrap_or("—");
                   match v.as_ref().and_then(|x| x.status) {
-                    Some(ApplyStatus::Applied) => format!("VPN policy verified · Exit IP: {exit}"),
+                    Some(ApplyStatus::Applied) => format!("Exit IP: {exit}"),
                     Some(ApplyStatus::Pending) => "Waiting for firewall confirmation…".into(),
                     Some(ApplyStatus::Failed) => "Policy unconfirmed. Retrying…".into(),
                     None => "No VPN preference saved.".into(),
@@ -316,7 +377,7 @@ fn Portal() -> impl IntoView {
                         pinned_server_id: if sv.is_empty() { None } else { Some(sv) },
                       })),false);
                     }
-                  }>"Reconnect"</button>
+                  }>{move ||if vpn().is_some_and(|v|v.enabled){"Reconnect"}else{"Connect VPN"}}</button>
                 </div>
               </section>
               <section>
@@ -379,10 +440,10 @@ fn Portal() -> impl IntoView {
               </section>
             </div>
           </Show>
-          <Show when=move || page.get() == Page::Dns || vpn().is_none()>
-          <div class="grid">
+          <Show when=move || !on_vpn()>
+          <div class="grid dns-grid">
             <div>
-              <section><h2>"Categories"</h2>
+              <section class="categories"><h2>"Protection categories"</h2>
                 <Show when=hagezi>
                   <div class="row"><div><b>"Ads & Trackers"</b><p>"HaGeZi Pro blocks ads, analytics and tracking domains."</p></div>
                     <button class="switch" role="switch" aria-label="Ads & Trackers" aria-checked=move ||prefs().block_ads.to_string()
@@ -418,8 +479,10 @@ fn Portal() -> impl IntoView {
                 </div>
                 </Show>
               </section>
+            </div>
+            <div>
               <section><h2>"Temporary pause"</h2>
-                <p>"Only your optional filters pause. Network protections stay on."</p>
+                <p>"Pause optional filters. Network protections stay on."</p>
                 {move || if seconds.get()>0 {
                   view!{<div class="actions"><code>{move ||format!("{:02}:{:02}",seconds.get()/60,seconds.get()%60)}</code>
                     <button disabled=disabled on:click=move |_|pause(0)>"Resume now"</button></div>}.into_any()

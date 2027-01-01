@@ -43,7 +43,7 @@ def check_cache(page):
       const cache = await caches.open(names[0]);
       return (await cache.keys()).map(r => new URL(r.url).pathname);
     }""")
-    assert "/pwa/offline.html" in paths
+    assert {"/pwa/offline.html", "/pwa/globe.svg", "/pwa/public-sans.woff2"} <= set(paths)
     assert any(p.endswith(".wasm") for p in paths)
     assert all(p.startswith("/pwa/") or p.endswith((".wasm", ".js", ".css")) for p in paths)
     assert not any(p.startswith(("/api/", "/health/")) for p in paths)
